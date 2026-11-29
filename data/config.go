@@ -23,6 +23,23 @@ var embeddedResultJSON []byte
 //go:embed cu/result.json
 var embeddedCuResultJSON []byte
 
+// ResolvePath 将任意路径解析为执行目录下的文件路径（只读取执行目录下的文件）
+func ResolvePath(path string) string {
+	dir := getTargetDir()
+	if path == "" {
+		return filepath.Join(dir, "goout.json")
+	}
+	if filepath.IsAbs(path) {
+		// 仅允许执行目录下的文件；否则回退到执行目录下的同名文件
+		rel, err := filepath.Rel(dir, path)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return path
+		}
+		return filepath.Join(dir, filepath.Base(path))
+	}
+	return filepath.Join(dir, path)
+}
+
 // getTargetDir 获取与运行文件或工作目录相同的目标目录（与 geosite.dat 同一目录）
 func getTargetDir() string {
 	targetDir := ""
@@ -172,7 +189,7 @@ func DefaultConfig() (*Config, error) {
 	}
 
 	return &Config{
-		V2RayConfigPath: configPath,
+		V2RayConfigPath: "goout.json",
 		SocksPort:       10808,
 		TunIP:           "10.0.0.2",
 		ServerAddress:   "127.0.0.1",
@@ -184,9 +201,7 @@ func DefaultConfig() (*Config, error) {
 }
 
 func LoadConfig(path string) (*Config, error) {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(getTargetDir(), path)
-	}
+	path = ResolvePath(path)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		cfg, cfgErr := DefaultConfig()
@@ -202,13 +217,13 @@ func LoadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return cfg, err
 	}
+	// 只读取执行目录下的文件：规范化 V2RayConfigPath
+	cfg.V2RayConfigPath = ResolvePath(cfg.V2RayConfigPath)
 	return cfg, nil
 }
 
 func SaveConfig(path string, cfg *Config) error {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(getTargetDir(), path)
-	}
+	path = ResolvePath(path)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}

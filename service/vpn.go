@@ -48,7 +48,7 @@ func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	proxyHost := host
 	proxyPort := port
 
-	configPaths := []string{"goout.json", "data/goout.json", "config_save.json"}
+	configPaths := []string{"goout.json"}
 	for _, path := range configPaths {
 		if content, err := os.ReadFile(path); err == nil {
 			var raw map[string]interface{}

@@ -49,10 +49,9 @@ func showConfigCheckResultDialog(w fyne.Window, statusTitle string, configConten
 func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServiceManager) {
 	var d dialog.Dialog
 
-	configPath := cfg.V2RayConfigPath
-	if configPath == "" {
-		configPath = "goout.json"
-	}
+	configPath := data.ResolvePath(cfg.V2RayConfigPath)
+	cfg.V2RayConfigPath = configPath
+	log.Printf("[Settings] Reading config path=%s", configPath)
 	fileBytes, err := os.ReadFile(configPath)
 	var rawCfg map[string]interface{}
 

@@ -61,11 +61,8 @@ func appendBoundedLogLines(existing []string, rawMsgs []string) []string {
 
 // resolveSharedV2RayConfig 统一解析 V2Ray 配置文件与入站端口，供 V2Ray 与 VPN 共同使用。
 func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
-	configPath := strings.TrimSpace(cfg.V2RayConfigPath)
-	if configPath == "" {
-		configPath = "goout.json"
-		cfg.V2RayConfigPath = configPath
-	}
+	configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
+	cfg.V2RayConfigPath = configPath
 
 	configBytes, err := os.ReadFile(configPath)
 	if err != nil {
@@ -108,19 +105,16 @@ func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 func SetupDashboard(w fyne.Window) {
 	cfg, err := data.LoadConfig("config_save.json")
 	if err != nil {
-		cfg, err = data.LoadConfig("config.json")
+		cfg, err = data.DefaultConfig()
 		if err != nil {
-			cfg, err = data.DefaultConfig()
-			if err != nil {
-				cfg = &data.Config{
-					V2RayConfigPath: "goout.json",
-					SocksPort:       10808,
-					TunIP:           "10.0.0.2",
-					ServerAddress:   "127.0.0.1",
-					ServerPort:      10809,
-					Subscriptions:   []string{},
-					RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
-				}
+			cfg = &data.Config{
+				V2RayConfigPath: "goout.json",
+				SocksPort:       10808,
+				TunIP:           "10.0.0.2",
+				ServerAddress:   "127.0.0.1",
+				ServerPort:      10809,
+				Subscriptions:   []string{},
+				RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
 			}
 		}
 	}
@@ -309,6 +303,7 @@ func SetupDashboard(w fyne.Window) {
 				_ = data.SaveConfig("config_save.json", cfg)
 
 				log.Printf("[Dashboard] Starting V2Ray with shared config=%s (socksPort=%d)", configPath, socksPort)
+				log.Printf("[Dashboard] Reading config path=%s", configPath)
 				err = v2rayMgr.Start(configBytes)
 				if err != nil {
 					log.Printf("[Dashboard] V2Ray start failed: %v", err)
@@ -431,11 +426,19 @@ func SetupDashboard(w fyne.Window) {
 			return
 		}
 		cfg.LineSelection = s
-		configPath := strings.TrimSpace(cfg.V2RayConfigPath)
-		if configPath == "" {
-			configPath = "goout.json"
+		configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
+		cfg.V2RayConfigPath = configPath
+		// 将 line_selection 写入 goout.json（v2ray 配置），而不是写入 Config 结构
+		if content, err := os.ReadFile(configPath); err == nil {
+			var raw map[string]interface{}
+			if json.Unmarshal(content, &raw) == nil {
+				raw["line_selection"] = s
+				if outBytes, err := json.MarshalIndent(raw, "", "    "); err == nil {
+					_ = os.WriteFile(configPath, outBytes, 0644)
+				}
+			}
 		}
-		_ = data.SaveConfig(configPath, cfg)
+		_ = data.SaveConfig("config_save.json", cfg)
 		_ = data.SetLineSelectionAndWriteResult(s)
 
 		dialog.ShowInformation("提示", "已切换线路为「"+s+"」，必须重启 v2ray 才能生效！", w)
