@@ -61,7 +61,15 @@ func appendBoundedLogLines(existing []string, rawMsgs []string) []string {
 
 // resolveSharedV2RayConfig 统一解析 V2Ray 配置文件与入站端口，供 V2Ray 与 VPN 共同使用。
 func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
+	if cfg == nil || strings.TrimSpace(cfg.V2RayConfigPath) == "" || filepath.Base(cfg.V2RayConfigPath) == "config_save.json" {
+		if cfg != nil {
+			cfg.V2RayConfigPath = "goout.json"
+		}
+	}
 	configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
+	if filepath.Base(configPath) == "config_save.json" {
+		configPath = data.ResolvePath("goout.json")
+	}
 	cfg.V2RayConfigPath = configPath
 
 	configBytes, err := os.ReadFile(configPath)
