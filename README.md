@@ -1,5 +1,7 @@
 # GoOut
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 GoOut 是一个基于 [v2ray](https://github.com/gzjjjfree/v5-result) 的跨平台代理与系统工具应用，使用 Go + Fyne 构建桌面/移动端 GUI。
 
 ## 功能特性
@@ -67,4 +69,6 @@ go test -v ./...
 
 ## 许可证
 
-见仓库根目录许可证文件。
+本项目采用 [MIT 许可证](LICENSE) 授权。
+
+> 注意：本项目内嵌 [v5-result](https://github.com/gzjjjfree/v5-result)（v2ray 核心），其遵循 AGPL-3.0 许可证。使用本项目时请同时遵守 v5-result 的许可证条款。
