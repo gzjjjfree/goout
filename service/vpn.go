@@ -38,7 +38,7 @@ func ProtectDialerControl(network, address string, c syscall.RawConn) error {
 // returning whether it's HTTP, along with the proxy host and port.
 func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	host := "127.0.0.1"
-	port := "10908"
+	port := "10909"
 	if parts := strings.Split(socksAddr, ":"); len(parts) == 2 {
 		host = parts[0]
 		port = parts[1]
@@ -86,12 +86,34 @@ func SetGlobalServiceLogHook(fn func(string)) {
 
 // VPNServiceManager handles cross-platform VPN/TUN lifecycle and routing configuration.
 type VPNServiceManager struct {
-	mu        sync.Mutex
-	active    bool
-	tunIP     string
-	gateway   string
-	socksHost string
-	onLog     func(string)
+	mu         sync.Mutex
+	active     bool
+	generation uint64
+	tunIP      string
+	gateway    string
+	socksHost  string
+	socksAddr  string
+	onLog      func(string)
+}
+
+// bumpGeneration increments the generation counter under lock and returns the
+// new value. Every lifecycle transition (start/stop) must call this so that any
+// in-flight async operation can detect it is targeting a stale generation.
+func (v *VPNServiceManager) bumpGeneration() uint64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.generation++
+	return v.generation
+}
+
+// isActiveForGeneration reports whether this manager is still active and belongs
+// to the given generation token. gen must be a value previously returned by
+// generationToken (or bumpGeneration). This guards deferred async state writes
+// against a stop-then-start race that would otherwise resurrect `active`.
+func (v *VPNServiceManager) isActiveForGeneration(gen uint64) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.active && v.generation == gen
 }
 
 func NewVPNServiceManager(tunIP, gateway string, onLog func(string)) *VPNServiceManager {

@@ -43,12 +43,9 @@ func sanitizeDashboardLine(line string) string {
 
 func appendBoundedLogLines(existing []string, rawMsgs []string) []string {
 	for _, msg := range rawMsgs {
-		if !core.ShouldAllowLog(msg) {
-			continue
-		}
 		for _, part := range strings.Split(msg, "\n") {
 			line := sanitizeDashboardLine(part)
-			if line == "" || !core.ShouldAllowLog(line) {
+			if line == "" {
 				continue
 			}
 			existing = append(existing, line)
@@ -110,7 +107,7 @@ func SetupDashboard(w fyne.Window) {
 		if err != nil {
 			cfg = &data.Config{
 				V2RayConfigPath: "goout.json",
-				SocksPort:       10808,
+				SocksPort:       10909,
 				TunIP:           "10.0.0.2",
 				ServerAddress:   "127.0.0.1",
 				ServerPort:      10809,
@@ -198,9 +195,6 @@ func SetupDashboard(w fyne.Window) {
 
 	var v2rayMgr *core.V2rayManager
 	onLog := func(msg string) {
-		if !core.ShouldAllowLog(msg) {
-			return
-		}
 		// lowerMsg := strings.ToLower(msg)
 		// if strings.Contains(lowerMsg, "stopping v2ray") ||
 		// 	strings.Contains(lowerMsg, "instance stopped") ||
@@ -443,4 +437,3 @@ func SetupDashboard(w fyne.Window) {
 	w.SetContent(content)
 	w.Resize(fyne.NewSize(450, 650))
 }
-

@@ -248,6 +248,30 @@ public class GoOutVpnService extends VpnService {
         Log.i(TAG, "onCreate: GoOutVpnService created");
     }
 
+    /**
+     * 当系统移除任务栈（如"清除应用"/"全部清除"）时回调。
+     * 与 onDestroy 一样回收 sInstance 并通知 Go 侧同步清理，
+     * 避免系统重建 Service 后 Go 侧 activeVPN 与 Java 侧 sInstance 不同步。
+     */
+    @Override
+    public void onTaskRemoved(android.content.Intent rootIntent) {
+        Log.i(TAG, "onTaskRemoved: notifying Go side to sync cleanup");
+        notifyServiceDestroyed();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    /**
+     * 通知 Go 侧当前 VpnService 实例已销毁（系统回收或任务清除）。
+     * Go 侧据此检测并清除失效的 activeVPN 与 tun2socks，保持两端同步。
+     */
+    private void notifyServiceDestroyed() {
+        try {
+            nativeNotifyServiceDestroyed();
+        } catch (Throwable t) {
+            Log.e(TAG, "notifyServiceDestroyed: exception", t);
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.i(TAG, "onStartCommand: action=" + (intent != null ? intent.getAction() : "null") + ", startId=" + startId);
@@ -480,6 +504,9 @@ public class GoOutVpnService extends VpnService {
     @Override
     public void onDestroy() {
         Log.i(TAG, "onDestroy");
+        // 先通知 Go 侧同步清理（清除失效的 activeVPN 与 tun2socks），
+        // 再回收本地接口与 sInstance，避免重建后两端不同步。
+        notifyServiceDestroyed();
         super.onDestroy();
         closeInterface();
         sInstance = null;
@@ -488,4 +515,6 @@ public class GoOutVpnService extends VpnService {
     public native void nativeStartVPNWithFD(int fd, String socksAddr);
 
     public static native void nativeOnVpnPermissionDenied();
+
+    public static native void nativeNotifyServiceDestroyed();
 }

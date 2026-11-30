@@ -178,6 +178,24 @@ func getWritableDir(subPath ...string) string {
 	return fallback
 }
 
+// newDefaultConfig 返回内置默认值构成的 Config，不含任何文件系统操作，
+// 因此在只读环境下也能安全调用。
+func newDefaultConfig() *Config {
+	return &Config{
+		V2RayConfigPath: "goout.json",
+		SocksPort:       10909,
+		TunIP:           "10.0.0.2",
+		ServerAddress:   "127.0.0.1",
+		ServerPort:      10809,
+		Subscriptions:   []string{},
+		RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
+		LineSelection:   "移动线路",
+	}
+}
+
+// DefaultConfig 返回内置默认值构成的 Config，并在默认配置文件缺失时将其写入磁盘。
+// 该函数会进行文件系统访问（Stat + 必要时 WriteFile），仅应在确实需要
+// 创建/兜底默认配置时调用；仅需要默认值的场景请使用 newDefaultConfig()。
 func DefaultConfig() (*Config, error) {
 	configDir := getTargetDir()
 	configPath := filepath.Join(configDir, "goout.json")
@@ -188,16 +206,7 @@ func DefaultConfig() (*Config, error) {
 		}
 	}
 
-	return &Config{
-		V2RayConfigPath: "goout.json",
-		SocksPort:       10808,
-		TunIP:           "10.0.0.2",
-		ServerAddress:   "127.0.0.1",
-		ServerPort:      10809,
-		Subscriptions:   []string{},
-		RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
-		LineSelection:   "移动线路",
-	}, nil
+	return newDefaultConfig(), nil
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -210,10 +219,8 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		return cfg, err
 	}
-	cfg, cfgErr := DefaultConfig()
-	if cfgErr != nil {
-		return nil, cfgErr
-	}
+	// 文件存在且读取成功：直接解析，跳过 DefaultConfig() 的 Stat/WriteFile 副作用。
+	cfg := newDefaultConfig()
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return cfg, err
 	}

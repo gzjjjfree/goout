@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/gzjjjfree/goout/data"
+	v2log "github.com/gzjjjfree/v5-result/common/log"
 )
 
 func TestV2rayManagerLifecycle(t *testing.T) {
@@ -79,19 +80,31 @@ func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
 	}
 }
 
-func TestLogLevelFiltering(t *testing.T) {
-	testCases := []string{
-		"[Debug] test debug",
-		"[Info] test info",
-		"[Warning] test warning",
-		"[Error] test error",
+// TestAccessMessageFiltering 验证 uiLogHandler 只放行 AccessMessage，过滤 GeneralMessage。
+func TestAccessMessageFiltering(t *testing.T) {
+	var received []string
+	h := &uiLogHandler{onLog: func(msg string) { received = append(received, msg) }}
+
+	// AccessMessage 应当被放行。
+	h.Handle(&v2log.AccessMessage{
+		From:   "10.0.0.2:12345",
+		To:     "example.com:443",
+		Status: v2log.AccessAccepted,
+		Detour: "main->backup",
+	})
+	if len(received) != 1 {
+		t.Errorf("Expected AccessMessage to be passed through, got %d messages (%v)", len(received), received)
 	}
 
-	for _, msg := range testCases {
-		SetLogLevel("none")
-		allowed := ShouldAllowLog(msg)
-		if !allowed {
-			t.Errorf("Expected message %q to be allowed when log level is hardcoded as 'none' and level is not considered, got %v", msg, allowed)
-		}
+	// GeneralMessage 应当被过滤。
+	h.Handle(&v2log.GeneralMessage{Severity: v2log.Severity_Info, Content: "diagnostic info"})
+	if len(received) != 1 {
+		t.Errorf("Expected GeneralMessage to be filtered out, got %d messages (%v)", len(received), received)
+	}
+
+	// nil 消息应当被安全忽略。
+	h.Handle(nil)
+	if len(received) != 1 {
+		t.Errorf("Expected nil message to be ignored, got %d messages (%v)", len(received), received)
 	}
 }

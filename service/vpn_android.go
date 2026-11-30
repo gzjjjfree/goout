@@ -67,6 +67,65 @@ static jclass goout_findVpnServiceClass(JNIEnv *env, jobject activity) {
     return cls;
 }
 
+static JavaVM *g_jvm = NULL;
+static jobject g_activity = NULL;
+
+static void goout_cache_jvm_and_activity(JNIEnv *env, jobject activity) {
+    if (!g_jvm) {
+        (*env)->GetJavaVM(env, &g_jvm);
+    }
+    if (activity && !g_activity) {
+        g_activity = (*env)->NewGlobalRef(env, activity);
+    }
+}
+
+static jboolean androidProtectSocketDirect(jint fd) {
+    JavaVM *jvm = g_jvm;
+    jobject activity = g_activity;
+    if (!jvm || !activity) {
+        return JNI_FALSE;
+    }
+    JNIEnv *env = NULL;
+    jint res = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+    int attached = 0;
+    if (res == JNI_EDETACHED) {
+        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != 0) {
+            return JNI_FALSE;
+        }
+        attached = 1;
+    } else if (res != JNI_OK) {
+        return JNI_FALSE;
+    }
+
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        if (attached) {
+            (*jvm)->DetachCurrentThread(jvm);
+        }
+        return JNI_FALSE;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "protectFd", "(I)Z");
+    jboolean ok = JNI_FALSE;
+    if (mid) {
+        ok = (*env)->CallStaticBooleanMethod(env, cls, mid, fd);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+            ok = JNI_FALSE;
+        }
+    } else {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    (*env)->DeleteLocalRef(env, cls);
+
+    if (attached) {
+        (*jvm)->DetachCurrentThread(jvm);
+    }
+    return ok;
+}
+
 static void androidStartVpnService(uintptr_t envPtr, uintptr_t activityPtr, const char *socksAddr) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
@@ -74,6 +133,7 @@ static void androidStartVpnService(uintptr_t envPtr, uintptr_t activityPtr, cons
         __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidStartVpnService: invalid env=%p or activity=%p", env, activity);
         return;
     }
+    goout_cache_jvm_and_activity(env, activity);
     __android_log_print(ANDROID_LOG_INFO, GOOUT_LOG_TAG, "androidStartVpnService: env=%p, activity=%p, socks=%s",
                         env, activity, socksAddr ? socksAddr : "");
     jclass cls = goout_findVpnServiceClass(env, activity);
@@ -141,6 +201,7 @@ static jboolean androidProtectSocket(uintptr_t envPtr, uintptr_t activityPtr, ji
     if (!env || !activity) {
         return JNI_FALSE;
     }
+    goout_cache_jvm_and_activity(env, activity);
     jclass cls = goout_findVpnServiceClass(env, activity);
     if (!cls) {
         return JNI_FALSE;
@@ -168,6 +229,7 @@ static jboolean androidCheckPermission(uintptr_t envPtr, uintptr_t activityPtr) 
     if (!env || !activity) {
         return JNI_FALSE;
     }
+    goout_cache_jvm_and_activity(env, activity);
     jclass cls = goout_findVpnServiceClass(env, activity);
     if (!cls) {
         return JNI_FALSE;
@@ -194,12 +256,11 @@ static jboolean androidCheckPermission(uintptr_t envPtr, uintptr_t activityPtr) 
 import "C"
 
 var (
-	androidMu        sync.Mutex
-	androidFD        int = -1
-	protectFunc      func(int) bool
-	activeVPN        *VPNServiceManager
-	currentSocksAddr string
-	fdReadyCh        chan int
+	androidMu   sync.Mutex
+	androidFD   int = -1
+	protectFunc func(int) bool
+	activeVPN   *VPNServiceManager
+	fdReadyCh   chan int
 )
 
 func init() {
@@ -207,17 +268,29 @@ func init() {
 		if fd < 0 {
 			return false
 		}
+		// Try direct thread-attached JNI protection (avoids driver.RunNative blocking/deadlock on non-main threads)
+		res := C.androidProtectSocketDirect(C.jint(fd))
+		if res != 0 {
+			return true
+		}
+
+		// Fallback to driver.RunNative if JVM/activity not cached yet
 		var success bool
-		_ = driver.RunNative(func(ctx any) error {
+		err := driver.RunNative(func(ctx any) error {
 			ac, ok := ctx.(*driver.AndroidContext)
 			if !ok || ac.Env == 0 || ac.Ctx == 0 {
 				return fmt.Errorf("invalid android context")
 			}
-			res := C.androidProtectSocket(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), C.jint(fd))
-			success = res != 0
+			C.goout_cache_jvm_and_activity(C.uintptr_t(ac.Env), C.jobject(ac.Ctx))
+			r := C.androidProtectSocket(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), C.jint(fd))
+			success = r != 0
 			return nil
 		})
-		return success
+		if err != nil || !success {
+			emitLog("[Android-VPN] CRITICAL: Failed to protect socket fd=%d (err=%v, success=%v). Socket may enter TUN loop!", fd, err, success)
+			return false
+		}
+		return true
 	})
 
 	protectSocketFD = func(fd int) bool {
@@ -328,18 +401,27 @@ func triggerAndroidStopVpnService() {
 }
 
 // StartVPN 触发 Android VpnService 建立 TUN 接口，并等待真实 TUN FD。
+//
+// 双重检查（check-and-set）必须在同一把锁下完成：从检查 v.active 到设置
+// v.active=true 全程持有 v.mu，避免两个并发调用都通过初检后各自触发一次
+// triggerAndroidVpnService。v.mu 在整个 StartVPN 期间保持持有，直到函数返回。
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()
+	defer v.mu.Unlock()
+
 	if v.active {
-		v.mu.Unlock()
 		return nil
 	}
-	v.mu.Unlock()
 
 	resetFDReadyChannel()
 
+	// 将 socks 地址绑定到 manager 实例（受 v.mu 保护），避免全局字符串在多次
+	// start/stop 之间被后续会话覆盖，导致 updateAndroidFD 的 goroutine 用错地址。
+	v.mu.Lock()
+	v.socksAddr = socksAddr
+	v.mu.Unlock()
+
 	androidMu.Lock()
-	currentSocksAddr = socksAddr
 	activeVPN = v
 	androidMu.Unlock()
 
@@ -361,15 +443,10 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 			activeVPN = nil
 		}
 		androidMu.Unlock()
-		v.mu.Lock()
-		v.active = false
-		v.mu.Unlock()
 		return fmt.Errorf("未收到系统 VPN TUN FD（可能授权弹窗未确认/被系统关闭，或已有其他 VPN 占用）")
 	}
 
-	v.mu.Lock()
 	v.active = true
-	v.mu.Unlock()
 	return nil
 }
 
@@ -384,7 +461,6 @@ func updateAndroidFD(fd int) {
 	androidMu.Lock()
 	androidFD = fd
 	v := activeVPN
-	socks := currentSocksAddr
 	ch := fdReadyCh
 	androidMu.Unlock()
 
@@ -400,37 +476,95 @@ func updateAndroidFD(fd int) {
 		return
 	}
 
-	socksToUse := socks
+	// 在持有 v.mu 的情况下同时读取 v 与其 socksAddr，确保二者属于同一个会话。
+	// 这样即使后续 StopVPN→StartVPN 覆盖了全局 activeVPN/currentSocksAddr，
+	// 本 goroutine 仍使用启动时绑定的地址，不会被后续会话污染。
+	v.mu.Lock()
+	socksToUse := v.socksAddr
+	v.mu.Unlock()
 	if socksToUse == "" {
-		socksToUse = "127.0.0.1:10908"
+		socksToUse = "127.0.0.1:10909"
 	}
 
 	emitLog("[Android-VPN] Real TUN FD=%d received, starting tun2socks (socks=%s)", fd, socksToUse)
+
+	startGen := v.bumpGeneration()
 
 	go func() {
 		jni.StopTun2Socks()
 		if err := jni.StartTun2Socks(fd, v.tunIP, v.gateway, socksToUse); err != nil {
 			emitLog("[Android-VPN] Failed to start tun2socks with real FD=%d: %v", fd, err)
-			v.mu.Lock()
-			v.active = false
-			v.mu.Unlock()
+			if v.isActiveForGeneration(startGen) {
+				v.mu.Lock()
+				v.active = false
+				v.mu.Unlock()
+			}
 			return
 		}
-		v.mu.Lock()
-		v.active = true
-		v.mu.Unlock()
+		if v.isActiveForGeneration(startGen) {
+			v.mu.Lock()
+			v.active = true
+			v.mu.Unlock()
+		}
 		emitLog("[Android-VPN] tun2socks running on real FD=%d", fd)
 	}()
+}
+
+// notifyServiceDestroyed 由 Java GoOutVpnService 在 onDestroy / onTaskRemoved
+// （系统回收或任务清除）时通过 JNI 调用。
+//
+// 背景：Java 侧 sInstance 在 Service 重建后会指向新实例，而 Go 侧 activeVPN
+// 仍指向旧会话的 manager，导致 protectFd 调用失效实例、tun2socks 在过期 fd 上
+// 继续运行。此函数检测并纠正该不同步：若 Go 侧仍在运行但 Java 侧已销毁，
+// 则清除 activeVPN、重置 fd 通道并停止 tun2socks。
+func notifyServiceDestroyed() {
+	androidMu.Lock()
+	v := activeVPN
+	activeVPN = nil
+	androidFD = -1
+	ch := fdReadyCh
+	androidMu.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- -1:
+		default:
+		}
+	}
+
+	if v == nil {
+		emitLog("[Android-VPN] notifyServiceDestroyed: no active VPN manager, nothing to clean up")
+		return
+	}
+
+	emitLog("[Android-VPN] Java VpnService destroyed, syncing Go side (clearing activeVPN + stopping tun2socks)")
+
+	// 停止 tun2socks 引擎，释放过期 TUN fd。
+	jni.StopTun2Socks()
+
+	// 将 manager 标记为未运行，并 bump generation 使在途的 updateAndroidFD
+	// goroutine 判定为过期而跳过其状态写，避免被复活。
+	v.mu.Lock()
+	v.active = false
+	v.generation++
+	v.mu.Unlock()
 }
 
 // StopVPN 停止 tun2socks，并让 Android 宿主回收 TUN 接口。
 func (v *VPNServiceManager) StopVPN() error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-
 	if !v.active && activeVPN != v {
+		v.mu.Unlock()
 		return nil
 	}
+
+	// Bump generation before releasing the lock so any in-flight async operation
+	// from updateAndroidFD (which writes v.active after StopVPN returns) observes
+	// a stale generation and skips its state write. This closes the classic
+	// "stop-then-start" race where the goroutine resurrects `active`.
+	v.generation++
+	gen := v.generation
+	v.mu.Unlock()
 
 	v.emitLog("[Android-VPN] Stopping Android VpnService TUN tunnel")
 
@@ -444,7 +578,10 @@ func (v *VPNServiceManager) StopVPN() error {
 	}
 	androidMu.Unlock()
 
+	v.mu.Lock()
 	v.active = false
+	v.mu.Unlock()
+	_ = gen
 	return nil
 }
 
@@ -454,8 +591,14 @@ func (v *VPNServiceManager) StopVPN() error {
 func StartVPNWithFD(fd int, socksAddr string) {
 	emitLog("[Android-VPN] Received VpnService FD=%d (socks: %s)", fd, socksAddr)
 	if socksAddr != "" {
+		// 将 socks 地址绑定到当前 manager 实例（受 v.mu 保护），
+		// 供 updateAndroidFD 的 goroutine 使用，避免污染全局字符串。
 		androidMu.Lock()
-		currentSocksAddr = socksAddr
+		if activeVPN != nil {
+			activeVPN.mu.Lock()
+			activeVPN.socksAddr = socksAddr
+			activeVPN.mu.Unlock()
+		}
 		androidMu.Unlock()
 	}
 	updateAndroidFD(fd)
@@ -467,6 +610,14 @@ func StartVPNWithFD(fd int, socksAddr string) {
 func Java_com_gzjjjfree_goout_GoOutVpnService_nativeStartVPNWithFD(env uintptr, thiz uintptr, fd int, socksAddrPtr uintptr) {
 	emitLog("[Android-JNI] nativeStartVPNWithFD called from Android VpnService with FD=%d", fd)
 	updateAndroidFD(fd)
+}
+
+// JNI 桥接: Java VpnService 销毁（onDestroy / onTaskRemoved）时通知 Go 侧同步清理
+//
+//export Java_com_gzjjjfree_goout_GoOutVpnService_nativeNotifyServiceDestroyed
+func Java_com_gzjjjfree_goout_GoOutVpnService_nativeNotifyServiceDestroyed(env uintptr, thiz uintptr) {
+	emitLog("[Android-JNI] nativeNotifyServiceDestroyed called")
+	notifyServiceDestroyed()
 }
 
 // JNI 桥接: 用户拒绝或取消 VPN 授权，或建立接口失败

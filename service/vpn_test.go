@@ -133,8 +133,8 @@ func TestCheckHttpInbound_MalformedSocksAddr(t *testing.T) {
 	if host != "127.0.0.1" {
 		t.Errorf("expected host 127.0.0.1, got %s", host)
 	}
-	if port != "10908" {
-		t.Errorf("expected port 10908, got %s", port)
+	if port != "10909" {
+		t.Errorf("expected port 10909, got %s", port)
 	}
 }
 

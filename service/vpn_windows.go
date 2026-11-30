@@ -7,7 +7,55 @@ import (
 	"fmt"
 	"os/exec"
 	"syscall"
+	"unsafe"
 )
+
+// windowsMajor 记录运行时检测到的 Windows 主版本号。
+// Windows 10/11 的主版本号均为 10；低于 10 表示旧版系统，
+// 其 WinINET 不支持 "socks=" 代理前缀语法（仅 Windows 10+ 支持）。
+var windowsMajor = detectWindowsVersion()
+
+// detectWindowsVersion 通过 ntdll.RtlGetVersion 获取准确的操作系统主版本号。
+// 不使用已废弃且受应用清单兼容 shim 影响的 kernel32.GetVersionExW，
+// 以便在 Windows 8.1 及更新版本上均返回真实主版本号。
+func detectWindowsVersion() uint32 {
+	ntdll, err := syscall.LoadLibrary("ntdll.dll")
+	if err != nil {
+		return 0
+	}
+	defer syscall.FreeLibrary(ntdll)
+
+	rtlGetVersion, err := syscall.GetProcAddress(ntdll, "RtlGetVersion")
+	if err != nil {
+		return 0
+	}
+
+	// OSVERSIONINFOEXW: dwMajorVersion(4) dwMinorVersion(8) dwBuildNumber(12)
+	var info struct {
+		dwLength       uint32
+		dwMajorVersion uint32
+		dwMinorVersion uint32
+		dwBuildNumber  uint32
+		dwPlatformId   uint32
+		cszServicePack [152]uint16 // wServicePackMajor/Minor + cszSpString(W)
+	}
+	info.dwLength = uint32(unsafe.Sizeof(info))
+
+	const statusSuccess = 0
+	rc, _, _ := syscall.Syscall(uintptr(rtlGetVersion), 1,
+		uintptr(unsafe.Pointer(&info)), 0, 0)
+	if rc != statusSuccess {
+		return 0
+	}
+	return info.dwMajorVersion
+}
+
+// isWindows10OrLater 报告运行时是否检测到 Windows 10 或更高版本。
+// 低于 Windows 10 时 WinINET 的 ProxyServer 不支持 "socks=" 前缀，
+// 该语法会被静默忽略，导致代理不生效但函数仍返回成功。
+func isWindows10OrLater() bool {
+	return windowsMajor >= 10
+}
 
 func runHiddenCommand(name string, args ...string) ([]byte, error) {
 	cmd := exec.Command(name, args...)
@@ -36,7 +84,20 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	v.emitLog("[Windows-SystemProxy] Enabling Windows System Proxy: %s", socksAddr)
 
-	proxyServerValue := fmt.Sprintf("socks=%s", socksAddr)
+	// Windows 10+ 的 WinINET 支持 "socks=" 前缀；旧版会静默忽略该语法，
+	// 因此仅在新版系统上使用 socks=，旧版回退为裸 host:port 并记录警告。
+	var proxyServerValue string
+	if isWindows10OrLater() {
+		proxyServerValue = fmt.Sprintf("socks=%s", socksAddr)
+	} else {
+		warning := "[Windows-SystemProxy] Detected Windows < 10 (major=" +
+			fmt.Sprintf("%d", windowsMajor) + "). " +
+			"The 'socks=' proxy scheme is not supported before Windows 10 and would be silently ignored. " +
+			"Falling back to a plain host:port system proxy; SOCKS routing may not take effect."
+		v.emitLog(warning)
+		proxyServerValue = socksAddr
+	}
+
 	isHttp, host, port := CheckHttpInbound(socksAddr)
 	if isHttp {
 		proxyServerValue = fmt.Sprintf("%s:%s", host, port)

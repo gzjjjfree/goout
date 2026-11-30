@@ -36,9 +36,32 @@ func CancelProxyContext() {
 	}
 }
 
+// engineMu 串行化 tun2socks 引擎的全局操作（Insert/Start/Stop）。
+//
+// tun2socks 的 engine.Insert/Start/Stop 是全局单例操作，无内部同步。
+// Android 路径下 updateAndroidFD 的 goroutine 会并发调用 StartTun2Socks，
+// 而 StopVPN 会调用 StopTun2Socks；两者交错执行 Insert/Start/Stop 会破坏
+// 引擎全局状态（例如 Stop 后另一个 goroutine 又 Insert/Start 导致重复启动）。
+// engineRun 记录引擎当前是否处于运行态，供并发调用做幂等判断。
+var (
+	engineMu  sync.Mutex
+	engineRun bool
+)
+
 // StartTun2Socks starts the embedded tun2socks engine (gVisor netstack) with xjasonlyu/tun2socks v2.
+//
+// 所有引擎调用通过 engineMu 串行化，避免 Android 路径下 updateAndroidFD 的
+// goroutine 与 StopVPN 的 StopTun2Socks 交错执行 Insert/Start/Stop 而破坏引擎全局状态。
 func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 	log.Printf("[Tun2Socks] StartTun2Socks called: fd=%d, tun=%s, gateway=%s, socks=%s", fd, tunAddr, gateway, socksServer)
+
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
+	if engineRun {
+		log.Printf("[Tun2Socks] StartTun2Socks called but engine already running; ignoring")
+		return nil
+	}
 
 	var deviceStr string
 	if fd >= 0 {
@@ -94,13 +117,24 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 		return startErr
 	}
 
+	engineRun = true
 	log.Println("[Tun2Socks] tun2socks engine started successfully.")
 	return nil
 }
 
 // StopTun2Socks stops the tun2socks engine.
+//
+// 同样通过 engineMu 串行化，避免与并发 StartTun2Socks 交错执行而破坏引擎全局状态。
 func StopTun2Socks() {
 	log.Println("[Tun2Socks] Stopping tun2socks engine...")
+
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
+	if !engineRun {
+		log.Println("[Tun2Socks] StopTun2Socks called but engine not running; ignoring")
+		return
+	}
 
 	func() {
 		defer func() {
@@ -111,5 +145,6 @@ func StopTun2Socks() {
 		engine.Stop()
 	}()
 
+	engineRun = false
 	log.Println("[Tun2Socks] tun2socks engine stopped.")
 }

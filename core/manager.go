@@ -20,118 +20,12 @@ import (
 	_ "github.com/gzjjjfree/v5-result/main/distro/all"
 )
 
-const (
-	logLevelDebug = iota
-	logLevelInfo
-	logLevelWarning
-	logLevelError
-	logLevelNone
-)
-
 var (
 	earlyLogs     []string
 	earlyMu       sync.Mutex
 	globalLogFile *os.File
 	logFileMu     sync.Mutex
-
-	logLevelMu      sync.RWMutex
-	currentLogLevel = logLevelInfo
 )
-
-// DefaultMinLogLevel 是允许的最小日志级别，低于该级别的日志会被钳位到该值。
-const DefaultMinLogLevel = logLevelDebug
-
-func parseLogLevel(raw string) int {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "debug":
-		return logLevelDebug
-	case "info":
-		return logLevelInfo
-	case "warning", "warn":
-		return logLevelWarning
-	case "error", "err":
-		return logLevelError
-	case "none", "off", "silent":
-		return logLevelNone
-	default:
-		// 空串 / 非法值一律按 info 级别处理。
-		return logLevelInfo
-	}
-}
-
-// clampLogLevel 将任意级别钳位到 [DefaultMinLogLevel, logLevelNone] 区间内。
-func clampLogLevel(lvl int) int {
-	if lvl < DefaultMinLogLevel {
-		return DefaultMinLogLevel
-	}
-	if lvl > logLevelNone {
-		return logLevelNone
-	}
-	return lvl
-}
-
-// SetLogLevel 设置运行时日志级别。空串或非法值会被钳位到 DefaultMinLogLevel。
-func SetLogLevel(levelStr string) {
-	lvl := clampLogLevel(parseLogLevel(levelStr))
-	logLevelMu.Lock()
-	currentLogLevel = lvl
-	logLevelMu.Unlock()
-}
-
-// GetLogLevel 返回当前运行时日志级别（整数）。
-func GetLogLevel() int {
-	logLevelMu.RLock()
-	defer logLevelMu.RUnlock()
-	return currentLogLevel
-}
-
-// LogLevelName 将整数级别映射为可读字符串，供 UI 选择器回显。
-func LogLevelName(level int) string {
-	switch level {
-	case logLevelDebug:
-		return "debug"
-	case logLevelInfo:
-		return "info"
-	case logLevelWarning:
-		return "warning"
-	case logLevelError:
-		return "error"
-	case logLevelNone:
-		return "none"
-	default:
-		return "warning"
-	}
-}
-
-// LogLevelOptions 返回 UI 选择器可用的全部级别字符串列表。
-func LogLevelOptions() []string {
-	return []string{"debug", "info", "warning", "error", "none"}
-}
-
-func detectMessageLevel(text string) int {
-	lower := strings.ToLower(text)
-	switch {
-	case strings.Contains(text, "[Error]"), strings.Contains(text, "[error]"), strings.Contains(lower, "error"), strings.Contains(lower, "failed"):
-		return logLevelError
-	case strings.Contains(text, "[Warning]"), strings.Contains(text, "[Warn]"), strings.Contains(lower, "warning"), strings.Contains(lower, "warn"):
-		return logLevelWarning
-	case strings.Contains(text, "[Debug]"), strings.Contains(text, "[debug]"):
-		return logLevelDebug
-	case strings.Contains(text, "[Info]"), strings.Contains(text, "[info]"):
-		return logLevelInfo
-	default:
-		return logLevelInfo
-	}
-}
-
-func ShouldAllowLog(text string) bool {
-	return true
-}
-
-func extractLogLevelFromConfig(configJSON []byte) string {
-	return "none"
-}
-
 
 type logWriter struct {
 	file *os.File
@@ -148,13 +42,16 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 
 	line := string(p)
 	trimmed := strings.TrimSpace(line)
-	if trimmed != "" && ShouldAllowLog(trimmed) {
+	if trimmed != "" {
 		earlyMu.Lock()
 		if globalManager != nil {
 			globalManager.addLog("%s", trimmed)
 		} else {
 			if len(earlyLogs) >= 500 {
-				earlyLogs = earlyLogs[len(earlyLogs)-499:]
+				// 复制底层数组后再截断，避免与 GetManager 中的并发读取共享同一底层数组
+				buf := make([]string, 499)
+				copy(buf, earlyLogs[len(earlyLogs)-499:])
+				earlyLogs = buf
 			}
 			earlyLogs = append(earlyLogs, trimmed)
 		}
@@ -214,15 +111,13 @@ func (h *uiLogHandler) Handle(msg v2log.Message) {
 	if msg == nil {
 		return
 	}
-	// 如果只想保留访问日志，可以判断其具体类型或字符串特征
-	text := msg.String()
-	// 例如：只允许包含 accepted 或 rejected 的访问日志，或者非 GeneralMessage
-	if _, ok := msg.(*v2log.GeneralMessage); ok {
-		return // 过滤掉所有通用诊断日志 ([Info], [Warning] 等)
+	// 只保留访问日志（AccessMessage），过滤掉通用诊断日志 ([Info], [Warning] 等 GeneralMessage)。
+	if _, ok := msg.(*v2log.AccessMessage); !ok {
+		return
 	}
 
 	if h.onLog != nil {
-		h.onLog(text)
+		h.onLog(msg.String())
 	}
 }
 
@@ -263,9 +158,6 @@ func GetManager(onLog func(string)) *V2rayManager {
 }
 
 func (m *V2rayManager) emitLog(msg string) {
-	if !ShouldAllowLog(msg) {
-		return
-	}
 	m.mu.Lock()
 	fn := m.onLog
 	m.mu.Unlock()
@@ -283,11 +175,8 @@ func (m *V2rayManager) emitLogUnfiltered(msg string) {
 	}
 }
 
-// logAndEmit 统一过滤并写入内存缓存与 UI 回调
+// logAndEmit 写入内存缓存与 UI 回调
 func (m *V2rayManager) logAndEmit(msg string) {
-	if !ShouldAllowLog(msg) {
-		return
-	}
 	m.logMu.Lock()
 	m.appendLogLocked(msg)
 	m.logMu.Unlock()
@@ -354,7 +243,6 @@ func formatConfigForLog(cfgBytes []byte) string {
 // Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）
 func (m *V2rayManager) Start(configJSON []byte) (err error) {
 	RegisterSocketProtect()
-	SetLogLevel(extractLogLevelFromConfig(configJSON))
 	m.emitLog("Starting V2Ray core instance...")
 
 	m.mu.Lock()
@@ -511,7 +399,6 @@ func (m *V2rayManager) CheckConfig(configJSON []byte) (err error) {
 	m.checkMu.Lock()
 	defer m.checkMu.Unlock()
 
-	SetLogLevel(extractLogLevelFromConfig(configJSON))
 	log.Println("Checking V2Ray configuration in memory...")
 	data.EnsureGeositeDat()
 	data.EnsureResultJSON()
