@@ -219,9 +219,6 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	// 只读取执行目录下的文件：规范化 V2RayConfigPath
 	cfg.V2RayConfigPath = ResolvePath(cfg.V2RayConfigPath)
-	if filepath.Base(cfg.V2RayConfigPath) == "config_save.json" {
-		cfg.V2RayConfigPath = ResolvePath("goout.json")
-	}
 	return cfg, nil
 }
 

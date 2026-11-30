@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -61,15 +62,7 @@ func appendBoundedLogLines(existing []string, rawMsgs []string) []string {
 
 // resolveSharedV2RayConfig 统一解析 V2Ray 配置文件与入站端口，供 V2Ray 与 VPN 共同使用。
 func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
-	if cfg == nil || strings.TrimSpace(cfg.V2RayConfigPath) == "" || filepath.Base(cfg.V2RayConfigPath) == "config_save.json" {
-		if cfg != nil {
-			cfg.V2RayConfigPath = "goout.json"
-		}
-	}
 	configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
-	if filepath.Base(configPath) == "config_save.json" {
-		configPath = data.ResolvePath("goout.json")
-	}
 	cfg.V2RayConfigPath = configPath
 
 	configBytes, err := os.ReadFile(configPath)
@@ -139,7 +132,7 @@ func SetupDashboard(w fyne.Window) {
 	scroll := container.NewVScroll(logLabel)
 
 	logChan := make(chan string, dashboardLogChanCap)
-	var flushScheduled atomicBool
+	var flushScheduled atomic.Bool
 	var lastRenderedText string
 
 	flushLogsToUI := func(force bool) {
@@ -249,9 +242,6 @@ func SetupDashboard(w fyne.Window) {
 			statusLabel.SetText("状态: V2Ray 运行中 | VPN 运行中")
 			v2rayBtn.SetText("停止 V2Ray 核心")
 			vpnBtn.SetText("停止 VPN")
-			if runtime.GOOS == "android" {
-				vpnBtn.Disable()
-			}
 			if configBtn != nil {
 				configBtn.Disable()
 			}
@@ -259,9 +249,6 @@ func SetupDashboard(w fyne.Window) {
 			statusLabel.SetText("状态: V2Ray 运行中 | VPN 已停止")
 			v2rayBtn.SetText("停止 V2Ray 核心")
 			vpnBtn.SetText("启动 VPN")
-			if runtime.GOOS == "android" {
-				vpnBtn.Disable()
-			}
 			if configBtn != nil {
 				configBtn.Disable()
 			}
@@ -269,9 +256,6 @@ func SetupDashboard(w fyne.Window) {
 			statusLabel.SetText("状态: V2Ray 已停止 | VPN 运行中")
 			v2rayBtn.SetText("启动 V2Ray 核心")
 			vpnBtn.SetText("停止 VPN")
-			if runtime.GOOS == "android" {
-				vpnBtn.Disable()
-			}
 			if configBtn != nil {
 				configBtn.Enable()
 			}
@@ -279,12 +263,15 @@ func SetupDashboard(w fyne.Window) {
 			statusLabel.SetText("状态: 已停止")
 			v2rayBtn.SetText("启动 V2Ray 核心")
 			vpnBtn.SetText("启动 VPN")
-			if runtime.GOOS == "android" {
-				vpnBtn.Disable()
-			}
 			if configBtn != nil {
 				configBtn.Enable()
 			}
+		}
+		// Android: VPN 未启动时禁用 v2ray 按钮（必须先启动 VPN）
+		if runtime.GOOS == "android" && !vpnRun {
+			v2rayBtn.Disable()
+		} else {
+			v2rayBtn.Enable()
 		}
 	}
 
@@ -392,27 +379,6 @@ func SetupDashboard(w fyne.Window) {
 
 	updateStatus()
 
-	if runtime.GOOS == "android" {
-		vpnBtn.Disable()
-		go func() {
-			_, _, socksPort, err := resolveSharedV2RayConfig(cfg)
-			if err == nil {
-				_ = data.SaveConfig("config_save.json", cfg)
-				if !vpnMgr.IsRunning() {
-					socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
-					_ = vpnMgr.StartVPN(socksAddr)
-				}
-				//if !v2rayMgr.IsRunning() {
-				//	_ = v2rayMgr.Start(configBytes)
-				//}
-				fyne.Do(func() {
-					updateStatus()
-					vpnBtn.Disable()
-				})
-			}
-		}()
-	}
-
 	clearBtn := widget.NewButton("清除日志", func() {
 		clearLogQueue()
 		v2rayMgr.ClearLogs()
@@ -478,23 +444,3 @@ func SetupDashboard(w fyne.Window) {
 	w.Resize(fyne.NewSize(450, 650))
 }
 
-type atomicBool struct {
-	mu  sync.Mutex
-	val bool
-}
-
-func (b *atomicBool) Store(v bool) {
-	b.mu.Lock()
-	b.val = v
-	b.mu.Unlock()
-}
-
-func (b *atomicBool) CompareAndSwap(oldVal, newVal bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.val == oldVal {
-		b.val = newVal
-		return true
-	}
-	return false
-}

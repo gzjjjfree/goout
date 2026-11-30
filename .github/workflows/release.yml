@@ -173,31 +173,44 @@ jobs:
           unzip -p "$ROOT_DIR/GoOut.apks" universal.apk > "$APK_SRC"
           mv "$ROOT_DIR/GoOut.aab" "$ROOT_DIR/GoOut_Native.aab"
 
-          # 4. 编译 GoOutVpnService.java 并与 classes.dex 合并
-          JAVA_SRC="$ROOT_DIR/android/app/src/main/java/com/gzjjjfree/goout/GoOutVpnService.java"
+          # 4. 编译 GoOutVpnService.java 和 GoOutActivity.java 并与 classes.dex 合并
+          JAVA_DIR="$ROOT_DIR/android/app/src/main/java/com/gzjjjfree/goout"
+          JAVA_SRC="$JAVA_DIR/GoOutVpnService.java"
+          ACTIVITY_SRC="$JAVA_DIR/GoOutActivity.java"
           COMPILED_DIR="$WORK_DIR/compiled"
           CLASSES_DEX="$WORK_DIR/classes.dex"
           PKGBASE="$WORK_DIR/pkgbase"
           OUTDEX="$WORK_DIR/outdex"
           MERGED_DEX="$WORK_DIR/merged.dex"
+          FYNE_CLASSES="$WORK_DIR/fyne-classes"
 
-          javac -cp "$ANDROID_PLATFORM" -d "$COMPILED_DIR" "$JAVA_SRC"
-          ls -l "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService.class"
+          # 编译 Fyne 的 GoNativeActivity（仅作 classpath，不合并进 classes.dex）
+          FYNE_SRC_DIR="$(go env GOMODCACHE)/fyne.io/fyne/v2@v2.8.2/internal/driver/mobile/app"
+          mkdir -p "$FYNE_CLASSES"
+          javac -cp "$ANDROID_PLATFORM" -d "$FYNE_CLASSES" \
+            "$FYNE_SRC_DIR/GoNativeActivity.java" \
+            "$FYNE_SRC_DIR/FyneNotificationReceiver.java"
+
+          javac -cp "$ANDROID_PLATFORM:$FYNE_CLASSES" -d "$COMPILED_DIR" "$JAVA_SRC" "$ACTIVITY_SRC"
+          ls -l "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService.class" "$COMPILED_DIR/com/gzjjjfree/goout/GoOutActivity.class"
 
           unzip -p "$APK_SRC" classes.dex > "$CLASSES_DEX"
           rm -rf "$PKGBASE" "$OUTDEX"
           mkdir -p "$PKGBASE/com/gzjjjfree/goout" "$OUTDEX"
           cp "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService"*".class" "$PKGBASE/com/gzjjjfree/goout/"
+          cp "$COMPILED_DIR/com/gzjjjfree/goout/GoOutActivity"*".class" "$PKGBASE/com/gzjjjfree/goout/"
 
           (
             cd "$PKGBASE"
             "$D8" --output "$OUTDEX" --lib "$ANDROID_PLATFORM" \
                   "$CLASSES_DEX" \
-                  com/gzjjjfree/goout/GoOutVpnService*.class
+                  com/gzjjjfree/goout/GoOutVpnService*.class \
+                  com/gzjjjfree/goout/GoOutActivity*.class
           )
 
           cp "$OUTDEX/classes.dex" "$MERGED_DEX"
           strings "$MERGED_DEX" | grep -q "GoOutVpnService"
+          strings "$MERGED_DEX" | grep -q "GoOutActivity"
 
           # 5. 解码 APK、注入 VpnService 清单声明并替换 classes.dex
           DECODED_DIR="$WORK_DIR/decoded"
@@ -210,17 +223,18 @@ jobs:
           java -jar "$APKTOOL_JAR" d -f "$APK_SRC" -o "$DECODED_DIR"
           ls "$DECODED_DIR/AndroidManifest.xml"
 
-          MANIFEST_PATH="$DECODED_DIR/AndroidManifest.xml" SERVICE_NAME=".GoOutVpnService" python3 - <<'PY'
+          MANIFEST_PATH="$DECODED_DIR/AndroidManifest.xml" SERVICE_NAME=".GoOutVpnService" ACTIVITY_NAME="com.gzjjjfree.goout.GoOutActivity" python3 - <<'PY'
           import os
           import sys
           import xml.etree.ElementTree as ET
 
           manifest_path = os.environ["MANIFEST_PATH"]
           service_name = os.environ["SERVICE_NAME"]
+          activity_name = os.environ["ACTIVITY_NAME"]
 
           if not os.path.isfile(manifest_path):
-              print(f"错误：找不到清单文件 {manifest_path}", file=sys.stderr)
-              sys.exit(1)
+            print(f"错误：找不到清单文件 {manifest_path}", file=sys.stderr)
+            sys.exit(1)
 
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", ANDROID_NS)
@@ -230,35 +244,46 @@ jobs:
           app_elem = root.find("application")
 
           if app_elem is None:
-              print("错误：AndroidManifest.xml 中未找到 <application> 节点", file=sys.stderr)
-              sys.exit(1)
+            print("错误：AndroidManifest.xml 中未找到 <application> 节点", file=sys.stderr)
+            sys.exit(1)
 
           attr_name = f"{{{ANDROID_NS}}}name"
           short_name = service_name.lstrip(".")
 
-          for svc_elem in app_elem.findall("service"):
-              existing = svc_elem.attrib.get(attr_name, "")
-              if existing == service_name or existing.endswith("." + short_name):
-                  print("manifest 已有 service，跳过")
-                  sys.exit(0)
+          # 1. 将主 Activity 从 org.golang.app.GoNativeActivity 替换为 GoOutActivity
+          for act_elem in app_elem.findall("activity"):
+            existing = act_elem.attrib.get(attr_name, "")
+            if existing == "org.golang.app.GoNativeActivity" or existing.endswith(".GoNativeActivity"):
+              act_elem.set(attr_name, activity_name)
+              print(f"manifest 主 Activity 已替换为 {activity_name}")
+              break
+          else:
+            print("警告：未找到 org.golang.app.GoNativeActivity，跳过 Activity 替换", file=sys.stderr)
 
-          svc_elem = ET.SubElement(
+          # 2. 注入 VpnService 声明
+          for svc_elem in app_elem.findall("service"):
+            existing = svc_elem.attrib.get(attr_name, "")
+            if existing == service_name or existing.endswith("." + short_name):
+              print("manifest 已有 service，跳过")
+              break
+          else:
+            svc_elem = ET.SubElement(
               app_elem,
               "service",
               {
-                  f"{{{ANDROID_NS}}}name": service_name,
-                  f"{{{ANDROID_NS}}}permission": "android.permission.BIND_VPN_SERVICE",
-                  f"{{{ANDROID_NS}}}exported": "true",
+                f"{{{ANDROID_NS}}}name": service_name,
+                f"{{{ANDROID_NS}}}permission": "android.permission.BIND_VPN_SERVICE",
+                f"{{{ANDROID_NS}}}exported": "true",
               },
-          )
-          intent_filter = ET.SubElement(svc_elem, "intent-filter")
-          ET.SubElement(intent_filter, "action", {f"{{{ANDROID_NS}}}name": "android.net.VpnService"})
+            )
+            intent_filter = ET.SubElement(svc_elem, "intent-filter")
+            ET.SubElement(intent_filter, "action", {f"{{{ANDROID_NS}}}name": "android.net.VpnService"})
+            print("manifest 已注入 service")
 
           if hasattr(ET, "indent"):
-              ET.indent(tree, space="    ")
+            ET.indent(tree, space="    ")
 
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
-          print("manifest 已注入 service")
           PY
 
           cp "$MERGED_DEX" "$DECODED_DIR/classes.dex"
@@ -270,6 +295,7 @@ jobs:
           rm -rf "$VERIFY_DIR"
           java -jar "$APKTOOL_JAR" d -f -s "$BUILT_APK" -o "$VERIFY_DIR"
           grep -n -C 5 "GoOutVpnService" "$VERIFY_DIR/AndroidManifest.xml"
+          grep -n -C 5 "GoOutActivity" "$VERIFY_DIR/AndroidManifest.xml"
 
           rm -f "$ALIGNED_APK" "$FINAL_APK"
           "$ZIPALIGN" -f -v 4 "$BUILT_APK" "$ALIGNED_APK"

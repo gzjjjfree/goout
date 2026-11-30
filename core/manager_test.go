@@ -2,7 +2,6 @@
 package core
 
 import (
-	"os"
 	"testing"
 
 	"github.com/gzjjjfree/goout/data"
@@ -45,16 +44,7 @@ func TestV2rayManagerLifecycle(t *testing.T) {
 }
 
 func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
-	cfg, err := data.DefaultConfig()
-	if err != nil {
-		t.Fatalf("failed to create default config: %v", err)
-	}
-	_ = os.WriteFile(cfg.V2RayConfigPath, data.GetDefaultConfigBytes(), 0644)
-
-	configBytes, err := os.ReadFile(cfg.V2RayConfigPath)
-	if err != nil {
-		t.Fatalf("Failed to read default config file: %v", err)
-	}
+	configBytes := data.GetDefaultConfigBytes()
 
 	mgr := GetManager(func(msg string) {
 		t.Logf("[V2Ray Log] %s", msg)
@@ -70,7 +60,7 @@ func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
 		t.Errorf("Failed to check valid default config: %v", checkErr)
 	}
 
-	err = mgr.Start(configBytes)
+	err := mgr.Start(configBytes)
 	if err != nil {
 		t.Fatalf("Failed to start v2ray with default config (geosite test): %v", err)
 	}
@@ -105,4 +95,3 @@ func TestLogLevelFiltering(t *testing.T) {
 		}
 	}
 }
-

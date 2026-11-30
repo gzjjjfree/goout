@@ -161,6 +161,35 @@ static jboolean androidProtectSocket(uintptr_t envPtr, uintptr_t activityPtr, ji
     (*env)->DeleteLocalRef(env, cls);
     return res;
 }
+
+static jboolean androidCheckPermission(uintptr_t envPtr, uintptr_t activityPtr) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    jobject activity = (jobject)activityPtr;
+    if (!env || !activity) {
+        return JNI_FALSE;
+    }
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        return JNI_FALSE;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "checkPermission",
+                                              "(Landroid/content/Context;)Z");
+    if (!mid) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        return JNI_FALSE;
+    }
+    jboolean res = (*env)->CallStaticBooleanMethod(env, cls, mid, activity);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        res = JNI_FALSE;
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return res;
+}
 */
 import "C"
 
@@ -258,6 +287,26 @@ func triggerAndroidVpnService(socksAddr string) error {
 		emitLog("[Android-VPN] driver.RunNative failed: %v", err)
 	}
 	return err
+}
+
+// CheckVPNPermission 查询系统 VPN 授权状态。
+// 返回 true 表示已授权（可直接启动 VPN）；false 表示未授权或查询失败。
+func CheckVPNPermission() bool {
+	var granted bool
+	err := driver.RunNative(func(ctx any) error {
+		ac, ok := ctx.(*driver.AndroidContext)
+		if !ok || ac.Env == 0 || ac.Ctx == 0 {
+			return fmt.Errorf("invalid android context")
+		}
+		res := C.androidCheckPermission(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx))
+		granted = res != 0
+		return nil
+	})
+	if err != nil {
+		emitLog("[Android-VPN] CheckVPNPermission failed: %v", err)
+		return false
+	}
+	return granted
 }
 
 // triggerAndroidStopVpnService 通过 JNI 让 Android 宿主停止 GoOutVpnService。

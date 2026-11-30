@@ -146,9 +146,19 @@ public class GoOutVpnService extends VpnService {
         }
     }
 
+    /**
+     * 检查授权状态并返回结果。
+     * 返回 true 表示已授权（可直接启动 VPN）；
+     * 返回 false 表示未授权（需弹窗，由调用方处理）。
+     */
+    public static boolean checkPermission(Context context) {
+        return isPermissionGranted(context);
+    }
+
     public static void startVpnService(Context context, String socksAddr) {
         if (context == null) {
             Log.e(TAG, "startVpnService: context is null");
+            nativeOnVpnPermissionDenied();
             return;
         }
         setCurrentSocksAddr(socksAddr);
@@ -158,6 +168,7 @@ public class GoOutVpnService extends VpnService {
             prepareIntent = VpnService.prepare(context);
         } catch (Throwable t) {
             Log.e(TAG, "VpnService.prepare failed", t);
+            nativeOnVpnPermissionDenied();
             return;
         }
 
@@ -168,6 +179,7 @@ public class GoOutVpnService extends VpnService {
                     Activity act = (Activity) context;
                     if (act.isFinishing() || act.isDestroyed()) {
                         Log.w(TAG, "Host Activity is finishing/destroyed");
+                        nativeOnVpnPermissionDenied();
                         return;
                     }
                     act.startActivityForResult(prepareIntent, REQUEST_VPN_PERMISSION);
@@ -176,9 +188,12 @@ public class GoOutVpnService extends VpnService {
                     prepareIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     context.startActivity(prepareIntent);
                     Log.i(TAG, "VPN permission intent launched via Context.startActivity(NEW_TASK)");
+                    // 非 Activity 上下文无法回调授权结果，直接拒绝
+                    nativeOnVpnPermissionDenied();
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "Failed to start VPN permission activity", t);
+                nativeOnVpnPermissionDenied();
             }
         } else {
             Log.i(TAG, "VPN permission already granted, starting GoOutVpnService");

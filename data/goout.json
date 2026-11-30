@@ -12,7 +12,7 @@
             "tag": "gz",
             "port": 10909,
             "listen": "127.0.0.1",
-            "protocol": "socks",
+            "protocol": "http",
             "sniffing": {
                 "enabled": true,
                 "destOverride": [
