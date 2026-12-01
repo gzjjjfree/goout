@@ -9,6 +9,31 @@ import android.util.Log;
  */
 public class GoOutActivity extends org.golang.app.GoNativeActivity {
     private static final String TAG = "GoOutActivity";
+    private static GoOutActivity sInstance;
+
+    @Override
+    protected void onCreate(android.os.Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        sInstance = this;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        sInstance = this;
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (sInstance == this) {
+            sInstance = null;
+        }
+    }
+
+    public static GoOutActivity getInstance() {
+        return sInstance;
+    }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {

@@ -163,9 +163,10 @@ public class GoOutVpnService extends VpnService {
         }
         setCurrentSocksAddr(socksAddr);
 
+        Context appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         Intent prepareIntent;
         try {
-            prepareIntent = VpnService.prepare(context);
+            prepareIntent = VpnService.prepare(appContext);
         } catch (Throwable t) {
             Log.e(TAG, "VpnService.prepare failed", t);
             nativeOnVpnPermissionDenied();
@@ -174,22 +175,18 @@ public class GoOutVpnService extends VpnService {
 
         if (prepareIntent != null) {
             Log.i(TAG, "VPN permission intent required, context=" + context.getClass().getName());
+            Activity act = GoOutActivity.getInstance();
+            if (act == null && context instanceof Activity) {
+                act = (Activity) context;
+            }
             try {
-                if (context instanceof Activity) {
-                    Activity act = (Activity) context;
-                    if (act.isFinishing() || act.isDestroyed()) {
-                        Log.w(TAG, "Host Activity is finishing/destroyed");
-                        nativeOnVpnPermissionDenied();
-                        return;
-                    }
+                if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                     act.startActivityForResult(prepareIntent, REQUEST_VPN_PERMISSION);
                     Log.i(TAG, "VPN permission intent launched via Activity.startActivityForResult");
                 } else {
                     prepareIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     context.startActivity(prepareIntent);
                     Log.i(TAG, "VPN permission intent launched via Context.startActivity(NEW_TASK)");
-                    // 非 Activity 上下文无法回调授权结果，直接拒绝
-                    nativeOnVpnPermissionDenied();
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "Failed to start VPN permission activity", t);
@@ -197,7 +194,7 @@ public class GoOutVpnService extends VpnService {
             }
         } else {
             Log.i(TAG, "VPN permission already granted, starting GoOutVpnService");
-            startServiceInternal(context);
+            startServiceInternal(appContext);
         }
     }
 
