@@ -402,38 +402,42 @@ func triggerAndroidStopVpnService() {
 
 // StartVPN 触发 Android VpnService 建立 TUN 接口，并等待真实 TUN FD。
 //
-// 双重检查（check-and-set）必须在同一把锁下完成：从检查 v.active 到设置
-// v.active=true 全程持有 v.mu，避免两个并发调用都通过初检后各自触发一次
-// triggerAndroidVpnService。v.mu 在整个 StartVPN 期间保持持有，直到函数返回。
+// check-and-set（检查 active/starting → 设置 starting=true）在同一把锁下完成，
+// 但锁随后立即释放，避免与 updateAndroidFD 的 v.mu.Lock() 死锁。
+//
+// tunDoneCh 在 check-and-set 之后、triggerAndroidVpnService 之前创建，
+// 确保 updateAndroidFD 的 goroutine 在 reportTunDone 时读到非 nil channel。
 //
 // 防重入：启动过程中（含等待系统授权弹窗）设置 v.starting=true，期间任何
 // 并发调用都会直接返回 ErrVPNStarting，避免重复弹框 / 重置 fdReadyCh 导致
 // FD 永远收不到。无论成功还是失败，最终都会复位 v.starting=false。
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.emitLog("[Android-VPN] StartVPN ENTER socks=%s active=%v starting=%v", socksAddr, v.active, v.starting)
-	v.mu.Lock()
 
-	// 已在运行：幂等返回，不做任何操作。
+	// check-and-set：在同一把锁下完成，避免两个并发调用都通过初检。
+	v.mu.Lock()
 	if v.active {
 		v.mu.Unlock()
 		v.emitLog("[Android-VPN] StartVPN already active, returning nil")
 		return nil
 	}
-	// 正在启动（等待系统授权弹窗或 TUN FD）：直接返回，避免重复触发。
 	if v.starting {
 		v.mu.Unlock()
 		v.emitLog("[Android-VPN] StartVPN already starting, returning ErrVPNStarting")
 		return ErrVPNStarting
 	}
 
-	// 进入临界区后全程持有 v.mu，直到函数返回。
-	resetFDReadyChannel()
-	v.emitLog("[Android-VPN] StartFDReadyChannel done, waiting for TUN FD")
-
 	// 将 socks 地址绑定到 manager 实例（受 v.mu 保护），避免全局字符串在多次
 	// start/stop 之间被后续会话覆盖，导致 updateAndroidFD 的 goroutine 用错地址。
 	v.socksAddr = socksAddr
 	v.starting = true
+	// 创建完成通道，供 tun2socks 启动 goroutine 回传结果。必须在 triggerAndroidVpnService
+	// 之前创建，确保 updateAndroidFD 的 goroutine 在 reportTunDone 时读到非 nil channel。
+	v.tunDoneCh = make(chan error, 1)
+	v.mu.Unlock()
+
+	resetFDReadyChannel()
+	v.emitLog("[Android-VPN] StartFDReadyChannel done, waiting for TUN FD")
 
 	androidMu.Lock()
 	activeVPN = v
@@ -447,6 +451,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		v.mu.Lock()
 		v.starting = false
 		v.active = false
+		v.tunDoneCh = nil
 		v.mu.Unlock()
 
 		androidMu.Lock()
@@ -474,20 +479,26 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	}
 	v.emitLog("[Android-VPN] WaitForAndroidFD OK: fd=%d", fd)
 
-	// 创建完成通道，供 tun2socks 启动 goroutine 回传结果。
-	v.tunDoneCh = make(chan error, 1)
-	v.emitLog("[Android-VPN] tunDoneCh created, waiting for tun2socks startup...")
-
 	// 等待 tun2socks 引擎真正启动（或失败）。只有当 goroutine 报告成功时
 	// 才把 active 置为 true，从而保证返回后 UI 的 updateStatus() 读到真实状态，
 	// 避免在"启动中"中间态刷新导致 Android 上 v2ray 按钮停留在禁用态。
-	tunErr := <-v.tunDoneCh
+	v.mu.Lock()
+	tunDoneCh := v.tunDoneCh
+	v.mu.Unlock()
+	if tunDoneCh == nil {
+		return fail(fmt.Errorf("tunDoneCh was cleared during startup"))
+	}
+	tunErr := <-tunDoneCh
 	if tunErr != nil {
 		v.emitLog("[Android-VPN] tun2socks reported error: %v", tunErr)
 		return fail(tunErr)
 	}
 
+	v.mu.Lock()
 	v.active = true
+	v.starting = false
+	v.tunDoneCh = nil
+	v.mu.Unlock()
 	v.emitLog("[Android-VPN] StartVPN SUCCESS: active=true, returning nil")
 	return nil
 }
@@ -559,7 +570,9 @@ func updateAndroidFD(fd int) {
 // reportTunDone 通知 StartVPN 的等待者 tun2socks 启动 goroutine 已完成，
 // 并回传其结果（nil=成功，非 nil=错误）。多次调用安全：仅首次有效。
 func (v *VPNServiceManager) reportTunDone(err error) {
+	v.mu.Lock()
 	ch := v.tunDoneCh
+	v.mu.Unlock()
 	if ch == nil {
 		return
 	}
@@ -605,6 +618,8 @@ func notifyServiceDestroyed() {
 	// goroutine 判定为过期而跳过其状态写，避免被复活。
 	v.mu.Lock()
 	v.active = false
+	v.starting = false
+	v.tunDoneCh = nil
 	v.generation++
 	v.mu.Unlock()
 }
@@ -639,6 +654,8 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	v.mu.Lock()
 	v.active = false
+	v.starting = false
+	v.tunDoneCh = nil
 	v.mu.Unlock()
 	_ = gen
 	return nil
@@ -701,6 +718,8 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env ui
 	if v != nil {
 		v.mu.Lock()
 		v.active = false
+		v.starting = false
+		v.tunDoneCh = nil
 		v.mu.Unlock()
 	}
 }
