@@ -413,12 +413,6 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		return nil
 	}
 
-	if !CheckVPNPermission() {
-		v.emitLog("[Android-VPN] VPN permission not granted, requesting permission via system dialog...")
-		_ = triggerAndroidVpnService(socksAddr)
-		return fmt.Errorf("请在系统弹窗中授权 VPN，然后再次点击启动")
-	}
-
 	resetFDReadyChannel()
 
 	// 将 socks 地址绑定到 manager 实例（受 v.mu 保护），避免全局字符串在多次
@@ -442,7 +436,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		return fmt.Errorf("start android vpn: %w", err)
 	}
 
-	fd, ok := WaitForAndroidFD(8 * time.Second)
+	fd, ok := WaitForAndroidFD(25 * time.Second)
 	if !ok || fd < 0 {
 		androidMu.Lock()
 		if activeVPN == v {
