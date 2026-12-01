@@ -452,6 +452,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		v.starting = false
 		v.active = false
 		v.tunDoneCh = nil
+		v.notifyStateChange()
 		v.mu.Unlock()
 
 		androidMu.Lock()
@@ -498,6 +499,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.active = true
 	v.starting = false
 	v.tunDoneCh = nil
+	v.notifyStateChange()
 	v.mu.Unlock()
 	v.emitLog("[Android-VPN] StartVPN SUCCESS: active=true, returning nil")
 	return nil
@@ -552,6 +554,7 @@ func updateAndroidFD(fd int) {
 			if v.isActiveForGeneration(startGen) {
 				v.mu.Lock()
 				v.active = false
+				v.notifyStateChange()
 				v.mu.Unlock()
 			}
 			v.reportTunDone(fmt.Errorf("tun2socks start failed: %w", err))
@@ -560,6 +563,7 @@ func updateAndroidFD(fd int) {
 		if v.isActiveForGeneration(startGen) {
 			v.mu.Lock()
 			v.active = true
+			v.notifyStateChange()
 			v.mu.Unlock()
 		}
 		emitLog("[Android-VPN] tun2socks running on real FD=%d", fd)
@@ -621,6 +625,7 @@ func notifyServiceDestroyed() {
 	v.starting = false
 	v.tunDoneCh = nil
 	v.generation++
+	v.notifyStateChange()
 	v.mu.Unlock()
 }
 
@@ -656,6 +661,7 @@ func (v *VPNServiceManager) StopVPN() error {
 	v.active = false
 	v.starting = false
 	v.tunDoneCh = nil
+	v.notifyStateChange()
 	v.mu.Unlock()
 	_ = gen
 	return nil
@@ -720,6 +726,7 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env ui
 		v.active = false
 		v.starting = false
 		v.tunDoneCh = nil
+		v.notifyStateChange()
 		v.mu.Unlock()
 	}
 }

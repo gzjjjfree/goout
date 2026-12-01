@@ -26,6 +26,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	}
 
 	v.active = true
+	v.notifyStateChange()
 	return nil
 }
 
@@ -46,5 +47,6 @@ func (v *VPNServiceManager) StopVPN() error {
 	v.emitLog("[Stub-VPN] Stopping cross-platform TUN simulation")
 	jni.StopTun2Socks()
 	v.active = false
+	v.notifyStateChange()
 	return nil
 }

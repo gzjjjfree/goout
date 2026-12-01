@@ -101,11 +101,37 @@ type VPNServiceManager struct {
 	socksAddr  string
 	onLog      func(string)
 
+	// onStateChange 在 active/starting 状态变化时被调用，用于通知 UI 刷新按钮状态。
+	// 调用方应在回调内部通过 fyne.Do 包装 UI 更新，避免在后台 goroutine 中直接操作 UI。
+	onStateChange func()
+
 	// tunDoneCh 在 Android 路径下由 StartVPN 创建，供 tun2socks 启动 goroutine
 	// 完成后回传结果（nil=成功，非 nil=错误）。StartVPN 必须等该通道关闭后
 	// 才返回，从而保证 active 反映真实状态，避免 UI 在中间态刷新导致 v2ray 按钮
 	// 停留在禁用态。非 Android 平台不使用该字段。
 	tunDoneCh chan error
+}
+
+// SetOnStateChange 设置状态变化回调。回调在状态变化后被调用，
+// 调用方应在回调内部通过 fyne.Do 包装 UI 更新。
+func (v *VPNServiceManager) SetOnStateChange(fn func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onStateChange = fn
+}
+
+// notifyStateChange 在状态变化后调用 onStateChange 回调（若存在）。
+// 调用方应在持有 v.mu 的情况下调用，回调内部不应再次获取 v.mu。
+// 为避免死锁，回调在锁释放后异步执行：先捕获回调引用，释放锁后再调用。
+// 调用方应在持有 v.mu 的情况下调用，回调内部不应再次获取 v.mu。
+func (v *VPNServiceManager) notifyStateChange() {
+	if v.onStateChange != nil {
+		fn := v.onStateChange
+		// 异步执行回调，避免在持锁时调用回调导致死锁
+		go func() {
+			fn()
+		}()
+	}
 }
 
 // bumpGeneration increments the generation counter under lock and returns the

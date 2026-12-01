@@ -231,6 +231,9 @@ func SetupDashboard(w fyne.Window) {
 	var configBtn *widget.Button
 
 	updateStatus := func() {
+		if v2rayBtn == nil || vpnBtn == nil {
+			return
+		}
 		v2Run := v2rayMgr.IsRunning()
 		vpnRun := vpnMgr.IsRunning()
 		log.Printf("[Dashboard] updateStatus called: v2Run=%v vpnRun=%v", v2Run, vpnRun)
@@ -275,6 +278,14 @@ func SetupDashboard(w fyne.Window) {
 		v2rayBtn.Refresh()
 		vpnBtn.Refresh()
 	}
+
+	// 状态变化回调：在 VPN 状态变化时通过 fyne.Do 刷新 UI 按钮状态。
+	// 回调在后台 goroutine 中被调用，必须通过 fyne.Do 包装 UI 更新。
+	vpnMgr.SetOnStateChange(func() {
+		fyne.Do(func() {
+			updateStatus()
+		})
+	})
 
 	v2rayBtn = widget.NewButton("启动 V2Ray 核心", func() {
 		v2rayBtn.Disable()

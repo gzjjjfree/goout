@@ -123,6 +123,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	v.socksHost = socksAddr
 	v.active = true
+	v.notifyStateChange()
 	v.emitLog("[Windows-SystemProxy] Windows System Proxy enabled successfully.")
 	return nil
 }
@@ -145,6 +146,7 @@ func (v *VPNServiceManager) StopVPN() error {
 	}
 
 	v.active = false
+	v.notifyStateChange()
 	v.emitLog("[Windows-SystemProxy] Windows System Proxy disabled successfully.")
 	return nil
 }
