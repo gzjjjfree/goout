@@ -12,7 +12,7 @@ public class GoOutActivity extends org.golang.app.GoNativeActivity {
     private static GoOutActivity sInstance;
 
     @Override
-    protected void onCreate(android.os.Bundle savedInstanceState) {
+    public void onCreate(android.os.Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         sInstance = this;
     }
