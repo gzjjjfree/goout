@@ -430,8 +430,6 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	// start/stop 之间被后续会话覆盖，导致 updateAndroidFD 的 goroutine 用错地址。
 	v.socksAddr = socksAddr
 	v.starting = true
-	v.generation++
-	gen := v.generation
 
 	androidMu.Lock()
 	activeVPN = v
