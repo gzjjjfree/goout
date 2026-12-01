@@ -233,6 +233,7 @@ func SetupDashboard(w fyne.Window) {
 	updateStatus := func() {
 		v2Run := v2rayMgr.IsRunning()
 		vpnRun := vpnMgr.IsRunning()
+		log.Printf("[Dashboard] updateStatus called: v2Run=%v vpnRun=%v", v2Run, vpnRun)
 		if v2Run && vpnRun {
 			statusLabel.SetText("状态: V2Ray 运行中 | VPN 运行中")
 			v2rayBtn.SetText("停止 V2Ray 核心")
@@ -264,8 +265,10 @@ func SetupDashboard(w fyne.Window) {
 		}
 		// Android: VPN 未启动时禁用 v2ray 按钮（必须先启动 VPN）
 		if runtime.GOOS == "android" && !vpnRun {
+			log.Printf("[Dashboard] Android: VPN not running, disabling v2rayBtn")
 			v2rayBtn.Disable()
 		} else {
+			log.Printf("[Dashboard] Android: VPN running (or non-android), enabling v2rayBtn")
 			v2rayBtn.Enable()
 		}
 		statusLabel.Refresh()
@@ -322,9 +325,10 @@ func SetupDashboard(w fyne.Window) {
 		go func() {
 			defer fyne.Do(func() {
 				vpnBtn.Enable()
+				log.Printf("[Dashboard] VPN button defer: calling updateStatus after StartVPN returned")
 				updateStatus()
 			})
-
+	
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("[Dashboard] VPN 启动 panic 已恢复: %v\n%s", r, debug.Stack())
@@ -333,7 +337,8 @@ func SetupDashboard(w fyne.Window) {
 					})
 				}
 			}()
-
+	
+			log.Printf("[Dashboard] VPN button clicked, vpnMgr.IsRunning()=%v", vpnMgr.IsRunning())
 			if !vpnMgr.IsRunning() {
 				// Android：启动前先查询系统 VPN 授权状态。
 				// - 已授权：直接 StartVPN（Java 侧建立 TUN 并回传 FD）。
@@ -373,7 +378,7 @@ func SetupDashboard(w fyne.Window) {
 					}
 				}
 				flushLogsToUI(true)
-				log.Printf("[Dashboard] VPN started successfully.")
+				log.Printf("[Dashboard] VPN started successfully. vpnMgr.IsRunning()=%v", vpnMgr.IsRunning())
 			} else {
 				fyne.Do(func() {
 					statusLabel.SetText("状态: VPN 停止中...")
