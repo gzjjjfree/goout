@@ -267,6 +267,9 @@ func SetupDashboard(w fyne.Window) {
 		} else {
 			v2rayBtn.Enable()
 		}
+		statusLabel.Refresh()
+		v2rayBtn.Refresh()
+		vpnBtn.Refresh()
 	}
 
 	v2rayBtn = widget.NewButton("启动 V2Ray 核心", func() {
