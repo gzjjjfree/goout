@@ -465,6 +465,17 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		return fmt.Errorf("未收到系统 VPN TUN FD（可能授权弹窗未确认/被系统关闭，或已有其他 VPN 占用）")
 	}
 
+	// 创建完成通道，供 tun2socks 启动 goroutine 回传结果。
+	v.tunDoneCh = make(chan error, 1)
+
+	// 等待 tun2socks 引擎真正启动（或失败）。只有当 goroutine 报告成功时
+	// 才把 active 置为 true，从而保证返回后 UI 的 updateStatus() 读到真实状态，
+	// 避免在"启动中"中间态刷新导致 Android 上 v2ray 按钮停留在禁用态。
+	tunErr := <-v.tunDoneCh
+	if tunErr != nil {
+		return fail(tunErr)
+	}
+
 	v.active = true
 	return nil
 }
@@ -518,6 +529,7 @@ func updateAndroidFD(fd int) {
 				v.active = false
 				v.mu.Unlock()
 			}
+			v.reportTunDone(fmt.Errorf("tun2socks start failed: %w", err))
 			return
 		}
 		if v.isActiveForGeneration(startGen) {
@@ -526,7 +538,21 @@ func updateAndroidFD(fd int) {
 			v.mu.Unlock()
 		}
 		emitLog("[Android-VPN] tun2socks running on real FD=%d", fd)
+		v.reportTunDone(nil)
 	}()
+}
+
+// reportTunDone 通知 StartVPN 的等待者 tun2socks 启动 goroutine 已完成，
+// 并回传其结果（nil=成功，非 nil=错误）。多次调用安全：仅首次有效。
+func (v *VPNServiceManager) reportTunDone(err error) {
+	ch := v.tunDoneCh
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- err:
+	default:
+	}
 }
 
 // notifyServiceDestroyed 由 Java GoOutVpnService 在 onDestroy / onTaskRemoved

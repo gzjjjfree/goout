@@ -100,6 +100,12 @@ type VPNServiceManager struct {
 	socksHost  string
 	socksAddr  string
 	onLog      func(string)
+
+	// tunDoneCh 在 Android 路径下由 StartVPN 创建，供 tun2socks 启动 goroutine
+	// 完成后回传结果（nil=成功，非 nil=错误）。StartVPN 必须等该通道关闭后
+	// 才返回，从而保证 active 反映真实状态，避免 UI 在中间态刷新导致 v2ray 按钮
+	// 停留在禁用态。非 Android 平台不使用该字段。
+	tunDoneCh chan error
 }
 
 // bumpGeneration increments the generation counter under lock and returns the
