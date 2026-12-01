@@ -394,6 +394,12 @@ func SetupDashboard(w fyne.Window) {
 				fyne.Do(func() {
 					statusLabel.SetText("状态: VPN 停止中...")
 				})
+				// Android: 关闭 VPN 前先强制关闭 v2ray，确保 v2ray 不会在 VPN 已停止后继续运行
+				if runtime.GOOS == "android" && v2rayMgr.IsRunning() {
+					log.Printf("[Dashboard] Android: stopping V2Ray before VPN stop")
+					_ = v2rayMgr.Stop()
+					log.Printf("[Dashboard] V2Ray core stopped (forced before VPN stop).")
+				}
 				_ = vpnMgr.StopVPN()
 				log.Printf("[Dashboard] VPN stopped.")
 			}
