@@ -42,6 +42,11 @@ func getActiveNetworkServices() []string {
 	return services
 }
 
+// CheckVPNPermission 在 macOS 上恒返回 true（系统代理无需额外授权）。
+func CheckVPNPermission() bool {
+	return true
+}
+
 // StartVPN enables macOS System Proxy pointing to the local proxy address (mirroring Windows System Proxy implementation).
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()

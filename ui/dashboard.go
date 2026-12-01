@@ -3,6 +3,7 @@ package ui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -334,6 +335,17 @@ func SetupDashboard(w fyne.Window) {
 			}()
 
 			if !vpnMgr.IsRunning() {
+				// Android：启动前先查询系统 VPN 授权状态。
+				// - 已授权：直接 StartVPN（Java 侧建立 TUN 并回传 FD）。
+				// - 未授权：StartVPN 内部会拉起系统授权弹窗，用户授权后 Java 侧自动启动服务并回传 FD，无需再次点击。
+				if runtime.GOOS == "android" {
+					if service.CheckVPNPermission() {
+						log.Printf("[Dashboard] Android VPN permission already granted, starting directly")
+					} else {
+						log.Printf("[Dashboard] Android VPN permission NOT granted, will prompt system authorization dialog")
+					}
+				}
+
 				fyne.Do(func() {
 					statusLabel.SetText("状态: VPN 启动中...")
 				})
@@ -348,11 +360,17 @@ func SetupDashboard(w fyne.Window) {
 				log.Printf("[Dashboard] Starting VPN manager with shared config=%s, SOCKS addr=%s", configPath, socksAddr)
 				err = vpnMgr.StartVPN(socksAddr)
 				if err != nil {
-					log.Printf("[Dashboard] VPN start failed: %v", err)
-					fyne.Do(func() {
-						dialog.ShowError(err, w)
-					})
-					return
+					// 正在启动中（等待系统授权弹窗或 TUN FD）时并发点击会返回 ErrVPNStarting，
+					// 此时仅记录日志，不弹错误框，避免误报。
+					if errors.Is(err, service.ErrVPNStarting) {
+						log.Printf("[Dashboard] VPN already starting (permission dialog pending), ignoring duplicate click")
+					} else {
+						log.Printf("[Dashboard] VPN start failed: %v", err)
+						fyne.Do(func() {
+							dialog.ShowError(err, w)
+						})
+						return
+					}
 				}
 				flushLogsToUI(true)
 				log.Printf("[Dashboard] VPN started successfully.")

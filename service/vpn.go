@@ -3,6 +3,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -18,6 +19,10 @@ import (
 var protectSocketFD = func(fd int) bool {
 	return true
 }
+
+// ErrVPNStarting 表示 VPN 正在启动中（等待系统授权弹窗或 TUN FD），
+// 此时并发调用 StartVPN 会直接返回该错误，避免重复弹框 / 重置 fd 通道。
+var ErrVPNStarting = errors.New("vpn starting, please retry after authorization")
 
 // ProtectDialerControl 可直接赋给 net.Dialer.Control。
 // 在 Android 开启 VPN 时会将出站 Socket FD 排除出 TUN 路由以走物理网卡；
@@ -88,6 +93,7 @@ func SetGlobalServiceLogHook(fn func(string)) {
 type VPNServiceManager struct {
 	mu         sync.Mutex
 	active     bool
+	starting   bool
 	generation uint64
 	tunIP      string
 	gateway    string

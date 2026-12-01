@@ -73,6 +73,11 @@ func runHiddenCommandRun(name string, args ...string) error {
 	return cmd.Run()
 }
 
+// CheckVPNPermission 在 Windows 上恒返回 true（系统代理无需额外授权）。
+func CheckVPNPermission() bool {
+	return true
+}
+
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()

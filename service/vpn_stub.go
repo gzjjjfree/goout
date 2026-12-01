@@ -29,6 +29,11 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	return nil
 }
 
+// CheckVPNPermission 在非 Android 平台恒返回 true（系统 VPN 权限始终可用）。
+func CheckVPNPermission() bool {
+	return true
+}
+
 // StopVPN stops cross-platform TUN simulation.
 func (v *VPNServiceManager) StopVPN() error {
 	v.mu.Lock()

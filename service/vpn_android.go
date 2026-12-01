@@ -405,21 +405,33 @@ func triggerAndroidStopVpnService() {
 // 双重检查（check-and-set）必须在同一把锁下完成：从检查 v.active 到设置
 // v.active=true 全程持有 v.mu，避免两个并发调用都通过初检后各自触发一次
 // triggerAndroidVpnService。v.mu 在整个 StartVPN 期间保持持有，直到函数返回。
+//
+// 防重入：启动过程中（含等待系统授权弹窗）设置 v.starting=true，期间任何
+// 并发调用都会直接返回 ErrVPNStarting，避免重复弹框 / 重置 fdReadyCh 导致
+// FD 永远收不到。无论成功还是失败，最终都会复位 v.starting=false。
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 
+	// 已在运行：幂等返回，不做任何操作。
 	if v.active {
+		v.mu.Unlock()
 		return nil
 	}
+	// 正在启动（等待系统授权弹窗或 TUN FD）：直接返回，避免重复触发。
+	if v.starting {
+		v.mu.Unlock()
+		return ErrVPNStarting
+	}
 
+	// 进入临界区后全程持有 v.mu，直到函数返回。
 	resetFDReadyChannel()
 
 	// 将 socks 地址绑定到 manager 实例（受 v.mu 保护），避免全局字符串在多次
 	// start/stop 之间被后续会话覆盖，导致 updateAndroidFD 的 goroutine 用错地址。
-	v.mu.Lock()
 	v.socksAddr = socksAddr
-	v.mu.Unlock()
+	v.starting = true
+	v.generation++
+	gen := v.generation
 
 	androidMu.Lock()
 	activeVPN = v
@@ -427,22 +439,31 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	v.emitLog("[Android-VPN] Requesting Android VPN permission/service, socks=%s", socksAddr)
 
-	if err := triggerAndroidVpnService(socksAddr); err != nil {
+	// 所有失败路径都必须复位 starting / active，并清理全局状态，
+	// 保证下次点击能重新进入启动流程。
+	fail := func(err error) error {
+		v.mu.Lock()
+		v.starting = false
+		v.active = false
+		v.mu.Unlock()
+
 		androidMu.Lock()
 		if activeVPN == v {
 			activeVPN = nil
 		}
 		androidMu.Unlock()
-		return fmt.Errorf("start android vpn: %w", err)
+
+		return err
+	}
+
+	if err := triggerAndroidVpnService(socksAddr); err != nil {
+		return fail(err)
 	}
 
 	fd, ok := WaitForAndroidFD(25 * time.Second)
 	if !ok || fd < 0 {
-		androidMu.Lock()
-		if activeVPN == v {
-			activeVPN = nil
-		}
-		androidMu.Unlock()
+		// 超时（授权弹窗未确认 / 被系统关闭 / 其他 VPN 占用）时复位状态，
+		// 让下次点击能重新弹框并启动。
 		return fmt.Errorf("未收到系统 VPN TUN FD（可能授权弹窗未确认/被系统关闭，或已有其他 VPN 占用）")
 	}
 
