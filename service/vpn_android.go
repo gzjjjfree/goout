@@ -281,7 +281,7 @@ func init() {
 			if !ok || ac.Env == 0 || ac.Ctx == 0 {
 				return fmt.Errorf("invalid android context")
 			}
-			C.goout_cache_jvm_and_activity(C.uintptr_t(ac.Env), C.jobject(ac.Ctx))
+			C.goout_cache_jvm_and_activity((*C.JNIEnv)(unsafe.Pointer(uintptr(ac.Env))), C.jobject(ac.Ctx))
 			r := C.androidProtectSocket(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), C.jint(fd))
 			success = r != 0
 			return nil
