@@ -26,6 +26,10 @@ public class GoOutVpnService extends VpnService {
     private static GoOutVpnService sInstance;
     private static String currentSocksAddr = "127.0.0.1:10909";
 
+    // 需要排除出 TUN 路由的 APP 包名列表（例如 "com.tencent.mm"）。
+    // 通过 setExcludedApps 设置，在 startVpn 中循环调用 addDisallowedApplication。
+    private static List<String> excludedApps = new ArrayList<>();
+
     // 默认排除私有/保留/环回/组播等非公网网段，使 VPN 仅接管对外公网 IP 流量
     private static List<String> excludedCidrs = Arrays.asList(
             "0.0.0.0/8",
@@ -107,6 +111,30 @@ public class GoOutVpnService extends VpnService {
             return;
         }
         setExcludedCidrs(Arrays.asList(cidrs));
+    }
+
+    /**
+     * 设置需要排除出 TUN 路由的 APP 包名列表（例如 "com.tencent.mm"）。
+     * 被排除的应用流量将完全绕过 TUN 接口，不经过 tun2socks/v2ray。
+     */
+    public static void setExcludedApps(List<String> packageNames) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            excludedApps = new ArrayList<>();
+            return;
+        }
+        List<String> normalized = new ArrayList<>();
+        for (String item : packageNames) {
+            if (item == null) {
+                continue;
+            }
+            String trimmed = item.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            normalized.add(trimmed);
+        }
+        excludedApps = normalized;
+        Log.i(TAG, "setExcludedApps: " + excludedApps);
     }
 
     public static boolean protectFd(int fd) {
@@ -290,14 +318,20 @@ public class GoOutVpnService extends VpnService {
             builder.setSession("GoOut")
                     .addAddress("10.0.0.2", 24);
 
-            // 让 GoOut 自身应用进程绕过 TUN 接口，避免自身流量进入虚拟网卡
-            //try {
-            //    String pkgName = getPackageName();
-            //    builder.addDisallowedApplication(pkgName);
-            //    Log.i(TAG, "startVpn: disallowed package " + pkgName + " from VPN");
-            //} catch (Throwable t) {
-            //    Log.w(TAG, "startVpn: addDisallowedApplication failed, continuing without disallow", t);
-            //}
+            // 循环排除用户指定的 APP 包名（含 GoOut 自身，若用户选择排除）
+            if (excludedApps != null && !excludedApps.isEmpty()) {
+                for (String pkgName : excludedApps) {
+                    if (pkgName == null || pkgName.trim().isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        builder.addDisallowedApplication(pkgName.trim());
+                        Log.i(TAG, "startVpn: disallowed package " + pkgName + " from VPN");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "startVpn: addDisallowedApplication failed for " + pkgName + ", continuing", t);
+                    }
+                }
+            }
 
             // 仅接管排除私有/保留/环回/组播网段后的公网路由，不指定 8.8.8.8 DNS
             addRoutesExcluding(builder, excludedCidrs);

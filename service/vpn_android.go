@@ -166,6 +166,77 @@ static void androidStartVpnService(uintptr_t envPtr, uintptr_t activityPtr, cons
     (*env)->DeleteLocalRef(env, cls);
 }
 
+static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, const char **packageNames, int count) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    jobject activity = (jobject)activityPtr;
+    if (!env || !activity) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: invalid env=%p or activity=%p", env, activity);
+        return;
+    }
+    goout_cache_jvm_and_activity(env, activity);
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: FindClass/LoadClass GoOutVpnService failed");
+        return;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setExcludedApps",
+                                              "(Ljava/util/List;)V");
+    if (!mid) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: GetStaticMethodID setExcludedApps failed");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        return;
+    }
+
+    // 构建 java.util.ArrayList<String>
+    jclass listClass = (*env)->FindClass(env, "java/util/ArrayList");
+    if (!listClass) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: FindClass ArrayList failed");
+        (*env)->DeleteLocalRef(env, cls);
+        return;
+    }
+    jmethodID listCtor = (*env)->GetMethodID(env, listClass, "<init>", "()V");
+    jobject list = (*env)->NewObject(env, listClass, listCtor);
+    (*env)->DeleteLocalRef(env, listClass);
+    if (!list) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: NewObject ArrayList failed");
+        (*env)->DeleteLocalRef(env, cls);
+        return;
+    }
+
+    jclass stringClass = (*env)->FindClass(env, "java/lang/String");
+    jmethodID addMethod = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, list), "add", "(Ljava/lang/Object;)Z");
+    if (!addMethod || !stringClass) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: GetMethodID add failed");
+        (*env)->DeleteLocalRef(env, list);
+        (*env)->DeleteLocalRef(env, cls);
+        return;
+    }
+
+    for (int i = 0; i < count; i++) {
+        if (packageNames[i] == NULL) continue;
+        jstring jstr = (*env)->NewStringUTF(env, packageNames[i]);
+        if (jstr) {
+            (*env)->CallBooleanMethod(env, list, addMethod, jstr);
+            (*env)->DeleteLocalRef(env, jstr);
+        }
+    }
+
+    (*env)->CallStaticVoidMethod(env, cls, mid, list);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "exception thrown by Java setExcludedApps");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    } else {
+        __android_log_print(ANDROID_LOG_INFO, GOOUT_LOG_TAG, "Java setExcludedApps returned normally (count=%d)", count);
+    }
+    (*env)->DeleteLocalRef(env, list);
+    (*env)->DeleteLocalRef(env, cls);
+}
+
 static void androidStopVpnService(uintptr_t envPtr, uintptr_t activityPtr) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
@@ -338,6 +409,45 @@ func WaitForAndroidFD(timeout time.Duration) (int, bool) {
 	case <-time.After(timeout):
 		return -1, false
 	}
+}
+
+// SetExcludedApps 通过 JNI 让 Android 宿主设置排除出 TUN 的 APP 包名列表。
+// packageNames 为空时清空排除列表。
+func SetExcludedApps(packageNames []string) error {
+	if len(packageNames) == 0 {
+		packageNames = []string{}
+	}
+	err := driver.RunNative(func(ctx any) error {
+		ac, ok := ctx.(*driver.AndroidContext)
+		if !ok {
+			return fmt.Errorf("not a driver.AndroidContext (got %T)", ctx)
+		}
+		if ac.Env == 0 || ac.Ctx == 0 {
+			return fmt.Errorf("driver.AndroidContext has zero Env or Ctx")
+		}
+		// 构建 C 字符串数组
+		cStrings := make([]*C.char, len(packageNames))
+		defer func() {
+			for _, s := range cStrings {
+				if s != nil {
+					C.free(unsafe.Pointer(s))
+				}
+			}
+		}()
+		for i, name := range packageNames {
+			cStrings[i] = C.CString(name)
+		}
+		var cArrayPtr **C.char
+		if len(cStrings) > 0 {
+			cArrayPtr = (**C.char)(unsafe.Pointer(&cStrings[0]))
+		}
+		C.androidSetExcludedApps(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), cArrayPtr, C.int(len(packageNames)))
+		return nil
+	})
+	if err != nil {
+		emitLog("[Android-VPN] SetExcludedApps failed: %v", err)
+	}
+	return err
 }
 
 // triggerAndroidVpnService 通过 JNI 让 Android 宿主启动 GoOutVpnService。

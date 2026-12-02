@@ -78,6 +78,11 @@ func CheckVPNPermission() bool {
 	return true
 }
 
+// SetExcludedApps 在 Windows 上为 no-op（按 APP 排除仅 Android 支持）。
+func SetExcludedApps(packageNames []string) error {
+	return nil
+}
+
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()

@@ -67,6 +67,40 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	tunIPEntry := widget.NewEntry()
 	tunIPEntry.SetText(cfg.TunIP)
 
+	// 排除 APP 包名列表（每行一个包名）
+	excludedAppsEntry := widget.NewMultiLineEntry()
+	excludedAppsEntry.SetText(strings.Join(cfg.ExcludedApps, "\n"))
+	excludedAppsEntry.Wrapping = fyne.TextWrapWord
+
+	// GoOut 自身应用是否排除（默认排除）
+	excludeSelfCheck := widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
+		// 复选框状态变化时，同步更新 excludedAppsEntry 文本
+		lines := strings.Split(excludedAppsEntry.Text, "\n")
+		var filtered []string
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			// 移除已存在的 GoOut 自身包名（避免重复）
+			if trimmed == "com.gzjjjfree.goout" {
+				continue
+			}
+			filtered = append(filtered, trimmed)
+		}
+		if checked {
+			filtered = append([]string{"com.gzjjjfree.goout"}, filtered...)
+		}
+		excludedAppsEntry.SetText(strings.Join(filtered, "\n"))
+	})
+	// 初始化复选框状态：如果列表中包含 GoOut 自身包名则勾选
+	for _, app := range cfg.ExcludedApps {
+		if strings.TrimSpace(app) == "com.gzjjjfree.goout" {
+			excludeSelfCheck.SetChecked(true)
+			break
+		}
+	}
+
 	mainForm := &widget.Form{
 		Items: []*widget.FormItem{
 			{Text: "TUN IP", Widget: tunIPEntry},
@@ -75,6 +109,10 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	mainTab := container.NewVBox(
 		widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		mainForm,
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("排除 APP 包名（每行一个，如 com.tencent.mm）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		excludeSelfCheck,
+		excludedAppsEntry,
 	)
 
 	inboundsContainer := container.NewVBox()
@@ -757,6 +795,23 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		cfg.TunIP = tunIPEntry.Text
 		vpnMgr.SetTunIP(cfg.TunIP)
 
+		// 解析排除 APP 包名列表
+		var excludedApps []string
+		for _, line := range strings.Split(excludedAppsEntry.Text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				excludedApps = append(excludedApps, trimmed)
+			}
+		}
+		cfg.ExcludedApps = excludedApps
+
+		// Android：保存后立即同步排除 APP 列表到 Java 侧
+		if runtime.GOOS == "android" {
+			if err := service.SetExcludedApps(cfg.ExcludedApps); err != nil {
+				log.Printf("[Settings] SetExcludedApps warning: %v", err)
+			}
+		}
+
 		if inbounds, ok := rawCfg["inbounds"].([]interface{}); ok && len(inbounds) > 0 {
 			for _, ib := range inbounds {
 				if ibMap, ok := ib.(map[string]interface{}); ok {
@@ -882,6 +937,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			_ = json.Unmarshal(defaultBytes, &rawCfg)
 			cfg.TunIP = "10.0.0.2"
 			tunIPEntry.SetText(cfg.TunIP)
+
+			// 重置排除 APP 列表
+			cfg.ExcludedApps = []string{}
+			excludedAppsEntry.SetText("")
+			excludeSelfCheck.SetChecked(false)
 
 			updateInboundsUI()
 			updateOutboundsUI()

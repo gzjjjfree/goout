@@ -372,6 +372,13 @@ func SetupDashboard(w fyne.Window) {
 				}
 				_ = data.SaveConfig("config_save.json", cfg)
 
+				// Android：启动 VPN 前设置排除 APP 包名列表
+				if runtime.GOOS == "android" && len(cfg.ExcludedApps) > 0 {
+					if err := service.SetExcludedApps(cfg.ExcludedApps); err != nil {
+						log.Printf("[Dashboard] SetExcludedApps warning: %v", err)
+					}
+				}
+
 				socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
 				log.Printf("[Dashboard] Starting VPN manager with shared config=%s, SOCKS addr=%s", configPath, socksAddr)
 				err = vpnMgr.StartVPN(socksAddr)
