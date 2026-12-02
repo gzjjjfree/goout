@@ -67,37 +67,46 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	tunIPEntry := widget.NewEntry()
 	tunIPEntry.SetText(cfg.TunIP)
 
-	// 排除 APP 包名列表（每行一个包名）
-	excludedAppsEntry := widget.NewMultiLineEntry()
-	excludedAppsEntry.SetText(strings.Join(cfg.ExcludedApps, "\n"))
-	excludedAppsEntry.Wrapping = fyne.TextWrapWord
+	// 排除 APP 包名列表（仅 Android 支持按 APP 排除）
+	var excludeSelfCheck *widget.Check
+	var appCheckMap map[string]*widget.Check // package -> check widget
+	var mainTabContainer *fyne.Container
 
-	// GoOut 自身应用是否排除（默认排除）
-	excludeSelfCheck := widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
-		// 复选框状态变化时，同步更新 excludedAppsEntry 文本
-		lines := strings.Split(excludedAppsEntry.Text, "\n")
-		var filtered []string
-		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" {
+	// 获取当前排除列表（统一接口）
+	getExcludedApps := func() []string {
+		if runtime.GOOS != "android" || appCheckMap == nil {
+			return []string{}
+		}
+		var result []string
+		if excludeSelfCheck != nil && excludeSelfCheck.Checked {
+			result = append(result, "com.gzjjjfree.goout")
+		}
+		for pkg, chk := range appCheckMap {
+			if chk.Checked {
+				result = append(result, pkg)
+			}
+		}
+		return result
+	}
+
+	// 设置排除列表（统一接口）
+	setExcludedApps := func(apps []string) {
+		if runtime.GOOS != "android" || appCheckMap == nil {
+			return
+		}
+		// 更新复选框状态
+		selfChecked := false
+		for _, pkg := range apps {
+			if pkg == "com.gzjjjfree.goout" {
+				selfChecked = true
 				continue
 			}
-			// 移除已存在的 GoOut 自身包名（避免重复）
-			if trimmed == "com.gzjjjfree.goout" {
-				continue
+			if chk, ok := appCheckMap[pkg]; ok {
+				chk.SetChecked(true)
 			}
-			filtered = append(filtered, trimmed)
 		}
-		if checked {
-			filtered = append([]string{"com.gzjjjfree.goout"}, filtered...)
-		}
-		excludedAppsEntry.SetText(strings.Join(filtered, "\n"))
-	})
-	// 初始化复选框状态：如果列表中包含 GoOut 自身包名则勾选
-	for _, app := range cfg.ExcludedApps {
-		if strings.TrimSpace(app) == "com.gzjjjfree.goout" {
-			excludeSelfCheck.SetChecked(true)
-			break
+		if excludeSelfCheck != nil {
+			excludeSelfCheck.SetChecked(selfChecked)
 		}
 	}
 
@@ -106,14 +115,112 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			{Text: "TUN IP", Widget: tunIPEntry},
 		},
 	}
-	mainTab := container.NewVBox(
-		widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		mainForm,
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle("排除 APP 包名（每行一个，如 com.tencent.mm）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		excludeSelfCheck,
-		excludedAppsEntry,
-	)
+
+	// 构建排除 APP 区域
+	var excludedAppsSection fyne.CanvasObject
+	if runtime.GOOS == "android" {
+		// Android：加载已安装应用列表
+		excludedAppsSection = container.NewVBox(
+			widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabel("正在加载已安装应用列表..."),
+		)
+		// 异步加载应用列表
+		go func() {
+			apps, err := service.GetInstalledApps()
+			if err != nil {
+				log.Printf("[Settings] GetInstalledApps error: %v", err)
+				fyne.Do(func() {
+					excludedAppsSection = container.NewVBox(
+						widget.NewLabelWithStyle("排除 APP 包名", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+						widget.NewLabel("加载应用列表失败: " + err.Error()),
+					)
+					if mainTabContainer != nil {
+						mainTabContainer.Objects = []fyne.CanvasObject{
+							widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+							mainForm,
+							widget.NewSeparator(),
+							excludedAppsSection,
+						}
+						mainTabContainer.Refresh()
+					}
+				})
+				return
+			}
+			fyne.Do(func() {
+				// 构建复选框列表
+				appCheckMap = make(map[string]*widget.Check)
+				checkBoxes := make([]fyne.CanvasObject, 0, len(apps)+1)
+
+				// GoOut 自身复选框
+				excludeSelfCheck = widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
+					// 复选框状态变化时，无需同步（getExcludedApps 会读取当前状态）
+				})
+				for _, app := range cfg.ExcludedApps {
+					if strings.TrimSpace(app) == "com.gzjjjfree.goout" {
+						excludeSelfCheck.SetChecked(true)
+						break
+					}
+				}
+				checkBoxes = append(checkBoxes, excludeSelfCheck)
+
+				// 已安装应用复选框
+				for _, app := range apps {
+					pkg := app.Package
+					name := app.Name
+					if name == "" {
+						name = pkg
+					}
+					chk := widget.NewCheck(fmt.Sprintf("%s (%s)", name, pkg), func(checked bool) {
+						// 复选框状态变化时，无需同步（getExcludedApps 会读取当前状态）
+					})
+					// 初始化复选框状态
+					for _, excluded := range cfg.ExcludedApps {
+						if strings.TrimSpace(excluded) == pkg {
+							chk.SetChecked(true)
+							break
+						}
+					}
+					appCheckMap[pkg] = chk
+					checkBoxes = append(checkBoxes, chk)
+				}
+
+				// 滚动容器
+				scroll := container.NewVScroll(container.NewVBox(checkBoxes...))
+				scroll.SetMinSize(fyne.NewSize(400, 200))
+
+				excludedAppsSection = container.NewVBox(
+					widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+					scroll,
+				)
+				// 更新 mainTab
+				if mainTabContainer != nil {
+					mainTabContainer.Objects = []fyne.CanvasObject{
+						widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+						mainForm,
+						widget.NewSeparator(),
+						excludedAppsSection,
+					}
+					mainTabContainer.Refresh()
+				}
+			})
+		}()
+	}
+
+	// 构建主设置 tab：仅 Android 显示排除 APP 区域
+	if runtime.GOOS == "android" {
+		mainTabContainer = container.NewVBox(
+			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			mainForm,
+			widget.NewSeparator(),
+			excludedAppsSection,
+		)
+	} else {
+		mainTabContainer = container.NewVBox(
+			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			mainForm,
+		)
+	}
+	mainTab := mainTabContainer
 
 	inboundsContainer := container.NewVBox()
 	var updateInboundsUI func()
@@ -796,14 +903,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		vpnMgr.SetTunIP(cfg.TunIP)
 
 		// 解析排除 APP 包名列表
-		var excludedApps []string
-		for _, line := range strings.Split(excludedAppsEntry.Text, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed != "" {
-				excludedApps = append(excludedApps, trimmed)
-			}
-		}
-		cfg.ExcludedApps = excludedApps
+		cfg.ExcludedApps = getExcludedApps()
 
 		// Android：保存后立即同步排除 APP 列表到 Java 侧
 		if runtime.GOOS == "android" {
@@ -940,8 +1040,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 
 			// 重置排除 APP 列表
 			cfg.ExcludedApps = []string{}
-			excludedAppsEntry.SetText("")
-			excludeSelfCheck.SetChecked(false)
+			setExcludedApps([]string{})
 
 			updateInboundsUI()
 			updateOutboundsUI()

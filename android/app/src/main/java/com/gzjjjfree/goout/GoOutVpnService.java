@@ -137,6 +137,63 @@ public class GoOutVpnService extends VpnService {
         Log.i(TAG, "setExcludedApps: " + excludedApps);
     }
 
+    /**
+     * 获取已安装应用列表，返回 JSON 字符串。
+     * 格式: [{"name":"应用名","package":"包名"}, ...]
+     * 仅返回用户可见的应用（排除系统应用和本应用）。
+     */
+    public static String getInstalledApps(Context context) {
+        if (context == null) {
+            return "[]";
+        }
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            android.content.pm.ApplicationInfo ai = context.getApplicationInfo();
+            String selfPackage = ai != null ? ai.packageName : "com.gzjjjfree.goout";
+            List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
+            StringBuilder json = new StringBuilder("[");
+            boolean first = true;
+            for (android.content.pm.ApplicationInfo app : apps) {
+                if (app == null || app.packageName == null) continue;
+                // 排除系统应用（非用户安装）和本应用
+                if ((app.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                if (app.packageName.equals(selfPackage)) continue;
+                String label = "";
+                try {
+                    label = pm.getApplicationLabel(app).toString();
+                } catch (Throwable t) {
+                    label = app.packageName;
+                }
+                if (label == null || label.trim().isEmpty()) label = app.packageName;
+                if (!first) json.append(",");
+                first = false;
+                json.append("{\"name\":\"").append(escapeJson(label)).append("\",\"package\":\"").append(escapeJson(app.packageName)).append("\"}");
+            }
+            json.append("]");
+            return json.toString();
+        } catch (Throwable t) {
+            Log.e(TAG, "getInstalledApps error", t);
+            return "[]";
+        }
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default: sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     public static boolean protectFd(int fd) {
         if (fd < 0) {
             Log.w(TAG, "protectFd: invalid fd=" + fd);

@@ -83,6 +83,17 @@ func SetExcludedApps(packageNames []string) error {
 	return nil
 }
 
+// InstalledApp 表示一个已安装的应用（非 Android 平台为空类型）。
+type InstalledApp struct {
+	Name    string `json:"name"`
+	Package string `json:"package"`
+}
+
+// GetInstalledApps 在 Windows 上返回空列表。
+func GetInstalledApps() ([]InstalledApp, error) {
+	return []InstalledApp{}, nil
+}
+
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Lock()

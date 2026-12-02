@@ -4,6 +4,7 @@ package service
 
 import (
 	"C"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
@@ -237,6 +238,56 @@ static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, cons
     (*env)->DeleteLocalRef(env, cls);
 }
 
+// androidGetInstalledApps 调用 Java 静态方法 getInstalledApps(Context)，
+// 返回 JSON 字符串（格式: [{"name":"...","package":"..."}, ...]）。
+// 返回的 C 字符串由调用者负责 free。
+static char *androidGetInstalledApps(uintptr_t envPtr, uintptr_t activityPtr) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    jobject activity = (jobject)activityPtr;
+    if (!env || !activity) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidGetInstalledApps: invalid env=%p or activity=%p", env, activity);
+        return NULL;
+    }
+    goout_cache_jvm_and_activity(env, activity);
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidGetInstalledApps: FindClass/LoadClass GoOutVpnService failed");
+        return NULL;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "getInstalledApps",
+                                              "(Landroid/content/Context;)Ljava/lang/String;");
+    if (!mid) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidGetInstalledApps: GetStaticMethodID getInstalledApps failed");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    jstring jstr = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid, activity);
+    if ((*env)->ExceptionCheck(env)) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidGetInstalledApps: exception in Java getInstalledApps");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    if (!jstr) {
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+    char *result = NULL;
+    if (utf) {
+        result = strdup(utf);
+        (*env)->ReleaseStringUTFChars(env, jstr, utf);
+    }
+    (*env)->DeleteLocalRef(env, jstr);
+    (*env)->DeleteLocalRef(env, cls);
+    return result;
+}
+
 static void androidStopVpnService(uintptr_t envPtr, uintptr_t activityPtr) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
@@ -448,6 +499,45 @@ func SetExcludedApps(packageNames []string) error {
 		emitLog("[Android-VPN] SetExcludedApps failed: %v", err)
 	}
 	return err
+}
+
+// InstalledApp 表示一个已安装的应用。
+type InstalledApp struct {
+	Name    string `json:"name"`
+	Package string `json:"package"`
+}
+
+// GetInstalledApps 通过 JNI 获取已安装应用列表（名称+包名）。
+// 仅返回用户可见的应用（排除系统应用和本应用）。
+func GetInstalledApps() ([]InstalledApp, error) {
+	var result []InstalledApp
+	err := driver.RunNative(func(ctx any) error {
+		ac, ok := ctx.(*driver.AndroidContext)
+		if !ok {
+			return fmt.Errorf("not a driver.AndroidContext (got %T)", ctx)
+		}
+		if ac.Env == 0 || ac.Ctx == 0 {
+			return fmt.Errorf("driver.AndroidContext has zero Env or Ctx")
+		}
+		cResult := C.androidGetInstalledApps(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx))
+		if cResult == nil {
+			return fmt.Errorf("androidGetInstalledApps returned NULL")
+		}
+		defer C.free(unsafe.Pointer(cResult))
+		jsonStr := C.GoString(cResult)
+		if jsonStr == "" {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+			return fmt.Errorf("failed to parse installed apps JSON: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		emitLog("[Android-VPN] GetInstalledApps failed: %v", err)
+		return nil, err
+	}
+	return result, nil
 }
 
 // triggerAndroidVpnService 通过 JNI 让 Android 宿主启动 GoOutVpnService。
