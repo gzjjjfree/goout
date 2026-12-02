@@ -513,7 +513,7 @@ type InstalledApp struct {
 }
 
 // GetInstalledApps 通过 JNI 获取已安装应用列表（名称+包名）。
-// 仅返回用户可见的应用（排除系统应用和本应用）。
+// 返回所有已安装的应用（含系统应用），仅排除本应用。
 func GetInstalledApps() ([]InstalledApp, error) {
 	var result []InstalledApp
 	err := driver.RunNative(func(ctx any) error {

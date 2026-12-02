@@ -140,7 +140,7 @@ public class GoOutVpnService extends VpnService {
     /**
      * 获取已安装应用列表，返回 JSON 字符串。
      * 格式: [{"name":"应用名","package":"包名"}, ...]
-     * 仅返回用户可见的应用（排除系统应用和本应用）。
+     * 返回所有已安装的应用（含系统应用），仅排除本应用。
      */
     public static String getInstalledApps(Context context) {
         if (context == null) {
@@ -155,8 +155,7 @@ public class GoOutVpnService extends VpnService {
             boolean first = true;
             for (android.content.pm.ApplicationInfo app : apps) {
                 if (app == null || app.packageName == null) continue;
-                // 排除系统应用（非用户安装）和本应用
-                if ((app.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                // 仅排除本应用（自身应用由 UI 的"排除 GoOut 自身应用"复选框单独处理）
                 if (app.packageName.equals(selfPackage)) continue;
                 String label = "";
                 try {
