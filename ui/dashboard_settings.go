@@ -1041,6 +1041,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			// 重置排除 APP 列表
 			cfg.ExcludedApps = []string{}
 			setExcludedApps([]string{})
+			if runtime.GOOS == "android" {
+				if err := service.SetExcludedApps(cfg.ExcludedApps); err != nil {
+					log.Printf("[Settings] SetExcludedApps warning: %v", err)
+				}
+			}
 
 			updateInboundsUI()
 			updateOutboundsUI()

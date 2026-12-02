@@ -22,6 +22,7 @@ import (
 #include <jni.h>
 #include <android/log.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define GOOUT_LOG_TAG "GoOutVpnService"
 
@@ -280,7 +281,11 @@ static char *androidGetInstalledApps(uintptr_t envPtr, uintptr_t activityPtr) {
     const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
     char *result = NULL;
     if (utf) {
-        result = strdup(utf);
+        size_t len = strlen(utf) + 1;
+        result = (char *)malloc(len);
+        if (result) {
+            strcpy(result, utf);
+        }
         (*env)->ReleaseStringUTFChars(env, jstr, utf);
     }
     (*env)->DeleteLocalRef(env, jstr);
