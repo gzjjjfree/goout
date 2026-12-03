@@ -117,7 +117,7 @@ func (h *uiLogHandler) Handle(msg v2log.Message) {
 	}
 
 	if h.onLog != nil {
-		h.onLog(msg.String())
+		h.onLog(time.Now().Format("2006/01/02 15:04:05") + " " + msg.String())
 	}
 }
 
