@@ -47,9 +47,8 @@ go build -o goout .
 ```
 
 该脚本会：
-1. 切换 v5-result 到 `android-vpn-protect` 分支
-2. 使用 `fyne release --os android/arm64` 编译 AAB
-3. 用 `bundletool` 转换为 APKS 并提取通用 APK
+1. 使用 `fyne release --os android/arm64` 编译 AAB
+2. 用 `bundletool` 转换为 APKS 并提取通用 APK
 
 > 需要 `Icon.png`、`upload-keystore.jks` 和 `bundletool` 位于仓库根目录。
 

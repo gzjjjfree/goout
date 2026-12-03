@@ -8,15 +8,12 @@ import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 
 /**
  * Android VpnService 宿主：负责调起系统 VPN、建立 TUN 接口，
- * 支持按 CIDR 排除特定网段/IP（如 8.8.8.8/32），并通过 JNI 把真实 fd 传回 Go 侧。
+ * 支持按 APP 包名排除特定应用，并通过 JNI 把真实 fd 传回 Go 侧。
  */
 public class GoOutVpnService extends VpnService {
     private static final String TAG = "GoOutVpnService";
@@ -29,36 +26,6 @@ public class GoOutVpnService extends VpnService {
     // 需要排除出 TUN 路由的 APP 包名列表（例如 "com.tencent.mm"）。
     // 通过 setExcludedApps 设置，在 startVpn 中循环调用 addDisallowedApplication。
     private static List<String> excludedApps = new ArrayList<>();
-
-    // 默认排除私有/保留/环回/组播等非公网网段，使 VPN 仅接管对外公网 IP 流量
-    private static List<String> excludedCidrs = Arrays.asList(
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "224.0.0.0/4",
-            "240.0.0.0/4",
-            "8.8.8.8/32",
-            "1.1.1.1/32",
-            "173.245.48.0/20",
-            "103.21.244.0/22",
-            "103.22.200.0/22",
-            "103.31.4.0/22",
-            "141.101.64.0/18",
-            "108.162.192.0/18",
-            "190.93.240.0/20",
-            "188.114.96.0/20",
-            "197.234.240.0/22",
-            "198.41.128.0/17",
-            "162.158.0.0/15",
-            "104.16.0.0/13",
-            "104.24.0.0/14",
-            "172.64.0.0/13",
-            "131.0.72.0/22"
-    );
 
     static {
         try {
@@ -78,39 +45,6 @@ public class GoOutVpnService extends VpnService {
 
     public static GoOutVpnService getInstance() {
         return sInstance;
-    }
-
-    /**
-     * 设置需要排除出 TUN 路由的 IPv4 地址或 CIDR 列表（例如 "8.8.8.8/32", "192.168.1.0/24"）。
-     */
-    public static void setExcludedCidrs(List<String> cidrs) {
-        if (cidrs == null || cidrs.isEmpty()) {
-            excludedCidrs = Collections.emptyList();
-            return;
-        }
-        List<String> normalized = new ArrayList<>();
-        for (String item : cidrs) {
-            if (item == null) {
-                continue;
-            }
-            String trimmed = item.trim();
-            if (trimmed.isEmpty()) {
-                continue;
-            }
-            if (!trimmed.contains("/")) {
-                trimmed = trimmed + "/32";
-            }
-            normalized.add(trimmed);
-        }
-        excludedCidrs = normalized;
-    }
-
-    public static void setExcludedCidrs(String... cidrs) {
-        if (cidrs == null) {
-            setExcludedCidrs(Collections.emptyList());
-            return;
-        }
-        setExcludedCidrs(Arrays.asList(cidrs));
     }
 
     /**
@@ -192,21 +126,6 @@ public class GoOutVpnService extends VpnService {
             }
         }
         return sb.toString();
-    }
-
-    public static boolean protectFd(int fd) {
-        if (fd < 0) {
-            Log.w(TAG, "protectFd: invalid fd=" + fd);
-            return false;
-        }
-        GoOutVpnService svc = sInstance;
-        if (svc != null) {
-            boolean ok = svc.protect(fd);
-            Log.i(TAG, "protectFd: fd=" + fd + ", success=" + ok);
-            return ok;
-        }
-        Log.w(TAG, "protectFd: GoOutVpnService instance is null, fd=" + fd);
-        return false;
     }
 
     public static void setCurrentSocksAddr(String addr) {
@@ -390,8 +309,8 @@ public class GoOutVpnService extends VpnService {
                 }
             }
 
-            // 仅接管排除私有/保留/环回/组播网段后的公网路由，不指定 8.8.8.8 DNS
-            addRoutesExcluding(builder, excludedCidrs);
+            // 接管全部路由；按 APP 包名排除的应用流量将绕过 TUN
+            builder.addRoute("0.0.0.0", 0);
 
             mInterface = builder.establish();
             if (mInterface == null) {
@@ -408,167 +327,6 @@ public class GoOutVpnService extends VpnService {
             }
         } catch (Throwable t) {
             Log.e(TAG, "startVpn: exception", t);
-        }
-    }
-
-    /**
-     * 将 [0.0.0.0, 255.255.255.255] 扣除所有 excludedCidrs 后，拆分为若干不重叠的 CIDR 并添加到 Builder。
-     */
-    private void addRoutesExcluding(Builder builder, List<String> cidrs) {
-        List<long[]> excludedRanges = new ArrayList<>();
-        if (cidrs != null) {
-            for (String cidr : cidrs) {
-                long[] range = parseIpv4CidrToRange(cidr);
-                if (range != null) {
-                    excludedRanges.add(range);
-                } else {
-                    Log.w(TAG, "Ignoring invalid IPv4 CIDR in exclusion list: " + cidr);
-                }
-            }
-        }
-
-        if (excludedRanges.isEmpty()) {
-            builder.addRoute("0.0.0.0", 0);
-            Log.i(TAG, "Added default route 0.0.0.0/0 (no excluded CIDRs)");
-            return;
-        }
-
-        // 合并重叠或相邻的排除区间
-        excludedRanges.sort((a, b) -> {
-            if (a[0] != b[0]) {
-                return Long.compare(a[0], b[0]);
-            }
-            return Long.compare(a[1], b[1]);
-        });
-
-        List<long[]> merged = new ArrayList<>();
-        for (long[] cur : excludedRanges) {
-            if (merged.isEmpty()) {
-                merged.add(new long[]{cur[0], cur[1]});
-            } else {
-                long[] last = merged.get(merged.size() - 1);
-                if (cur[0] <= last[1] + 1L) {
-                    if (cur[1] > last[1]) {
-                        last[1] = cur[1];
-                    }
-                } else {
-                    merged.add(new long[]{cur[0], cur[1]});
-                }
-            }
-        }
-
-        // 计算 [0, 0xFFFFFFFFL] 补集并转换为 CIDR 路由
-        long cursor = 0L;
-        final long maxIp = 0xFFFFFFFFL;
-        int addedCount = 0;
-
-        for (long[] ex : merged) {
-            long exStart = Math.max(0L, ex[0]);
-            long exEnd = Math.min(maxIp, ex[1]);
-            if (exStart > cursor) {
-                addedCount += addRangeAsCidrs(builder, cursor, exStart - 1L);
-            }
-            if (exEnd >= maxIp) {
-                cursor = maxIp + 1L;
-                break;
-            }
-            cursor = exEnd + 1L;
-        }
-
-        if (cursor <= maxIp) {
-            addedCount += addRangeAsCidrs(builder, cursor, maxIp);
-        }
-
-        Log.i(TAG, "Added " + addedCount + " TUN routes excluding " + cidrs);
-    }
-
-    private int addRangeAsCidrs(Builder builder, long start, long end) {
-        int count = 0;
-        long cur = start;
-        while (cur <= end) {
-            int maxAlignBits = 32;
-            if (cur != 0L) {
-                int trailingZeros = Long.numberOfTrailingZeros(cur);
-                maxAlignBits = Math.min(32, trailingZeros);
-            }
-            long remaining = end - cur + 1L;
-            int fitBits = 63 - Long.numberOfLeadingZeros(remaining);
-            int prefixLen = 32 - Math.min(maxAlignBits, fitBits);
-            long blockSize = 1L << (32 - prefixLen);
-
-            InetAddress addr = longToIpv4Address(cur);
-            if (addr != null) {
-                builder.addRoute(addr, prefixLen);
-                count++;
-            }
-
-            if (cur + blockSize - 1L == end || blockSize == (1L << 32)) {
-                break;
-            }
-            cur += blockSize;
-        }
-        return count;
-    }
-
-    private long[] parseIpv4CidrToRange(String cidr) {
-        if (cidr == null || cidr.isEmpty()) {
-            return null;
-        }
-        String[] parts = cidr.split("/");
-        if (parts.length != 2) {
-            return null;
-        }
-        int prefix;
-        try {
-            prefix = Integer.parseInt(parts[1].trim());
-        } catch (NumberFormatException e) {
-            return null;
-        }
-        if (prefix < 0 || prefix > 32) {
-            return null;
-        }
-        long ip = ipv4StringToLong(parts[0].trim());
-        if (ip < 0) {
-            return null;
-        }
-        long mask = prefix == 0 ? 0L : (~0L << (32 - prefix)) & 0xFFFFFFFFL;
-        long start = ip & mask;
-        long end = start | ((~mask) & 0xFFFFFFFFL);
-        return new long[]{start, end};
-    }
-
-    private long ipv4StringToLong(String ipStr) {
-        String[] octets = ipStr.split("\\.");
-        if (octets.length != 4) {
-            return -1L;
-        }
-        long result = 0L;
-        for (String o : octets) {
-            int val;
-            try {
-                val = Integer.parseInt(o);
-            } catch (NumberFormatException e) {
-                return -1L;
-            }
-            if (val < 0 || val > 255) {
-                return -1L;
-            }
-            result = (result << 8) | (val & 0xFFL);
-        }
-        return result & 0xFFFFFFFFL;
-    }
-
-    private InetAddress longToIpv4Address(long ip) {
-        byte[] bytes = new byte[]{
-                (byte) ((ip >>> 24) & 0xFF),
-                (byte) ((ip >>> 16) & 0xFF),
-                (byte) ((ip >>> 8) & 0xFF),
-                (byte) (ip & 0xFF)
-        };
-        try {
-            return InetAddress.getByAddress(bytes);
-        } catch (Exception e) {
-            return null;
         }
     }
 

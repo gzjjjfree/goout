@@ -81,53 +81,6 @@ static void goout_cache_jvm_and_activity(JNIEnv *env, jobject activity) {
     }
 }
 
-static jboolean androidProtectSocketDirect(jint fd) {
-    JavaVM *jvm = g_jvm;
-    jobject activity = g_activity;
-    if (!jvm || !activity) {
-        return JNI_FALSE;
-    }
-    JNIEnv *env = NULL;
-    jint res = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
-    int attached = 0;
-    if (res == JNI_EDETACHED) {
-        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != 0) {
-            return JNI_FALSE;
-        }
-        attached = 1;
-    } else if (res != JNI_OK) {
-        return JNI_FALSE;
-    }
-
-    jclass cls = goout_findVpnServiceClass(env, activity);
-    if (!cls) {
-        if (attached) {
-            (*jvm)->DetachCurrentThread(jvm);
-        }
-        return JNI_FALSE;
-    }
-    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "protectFd", "(I)Z");
-    jboolean ok = JNI_FALSE;
-    if (mid) {
-        ok = (*env)->CallStaticBooleanMethod(env, cls, mid, fd);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionDescribe(env);
-            (*env)->ExceptionClear(env);
-            ok = JNI_FALSE;
-        }
-    } else {
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-        }
-    }
-    (*env)->DeleteLocalRef(env, cls);
-
-    if (attached) {
-        (*jvm)->DetachCurrentThread(jvm);
-    }
-    return ok;
-}
-
 static void androidStartVpnService(uintptr_t envPtr, uintptr_t activityPtr, const char *socksAddr) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
@@ -322,34 +275,6 @@ static void androidStopVpnService(uintptr_t envPtr, uintptr_t activityPtr) {
     (*env)->DeleteLocalRef(env, cls);
 }
 
-static jboolean androidProtectSocket(uintptr_t envPtr, uintptr_t activityPtr, jint fd) {
-    JNIEnv *env = (JNIEnv *)envPtr;
-    jobject activity = (jobject)activityPtr;
-    if (!env || !activity) {
-        return JNI_FALSE;
-    }
-    goout_cache_jvm_and_activity(env, activity);
-    jclass cls = goout_findVpnServiceClass(env, activity);
-    if (!cls) {
-        return JNI_FALSE;
-    }
-    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "protectFd", "(I)Z");
-    if (!mid) {
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-        }
-        (*env)->DeleteLocalRef(env, cls);
-        return JNI_FALSE;
-    }
-    jboolean res = (*env)->CallStaticBooleanMethod(env, cls, mid, fd);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionDescribe(env);
-        (*env)->ExceptionClear(env);
-    }
-    (*env)->DeleteLocalRef(env, cls);
-    return res;
-}
-
 static jboolean androidCheckPermission(uintptr_t envPtr, uintptr_t activityPtr) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
@@ -385,45 +310,9 @@ import "C"
 var (
 	androidMu   sync.Mutex
 	androidFD   int = -1
-	protectFunc func(int) bool
 	activeVPN   *VPNServiceManager
 	fdReadyCh   chan int
 )
-
-func init() {
-	RegisterProtectCallback(func(fd int) bool {
-		if fd < 0 {
-			return false
-		}
-		// Try direct thread-attached JNI protection (avoids driver.RunNative blocking/deadlock on non-main threads)
-		res := C.androidProtectSocketDirect(C.jint(fd))
-		if res != 0 {
-			return true
-		}
-
-		// Fallback to driver.RunNative if JVM/activity not cached yet
-		var success bool
-		err := driver.RunNative(func(ctx any) error {
-			ac, ok := ctx.(*driver.AndroidContext)
-			if !ok || ac.Env == 0 || ac.Ctx == 0 {
-				return fmt.Errorf("invalid android context")
-			}
-			C.goout_cache_jvm_and_activity((*C.JNIEnv)(unsafe.Pointer(uintptr(ac.Env))), C.jobject(ac.Ctx))
-			r := C.androidProtectSocket(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), C.jint(fd))
-			success = r != 0
-			return nil
-		})
-		if err != nil || !success {
-			emitLog("[Android-VPN] CRITICAL: Failed to protect socket fd=%d (err=%v, success=%v). Socket may enter TUN loop!", fd, err, success)
-			return false
-		}
-		return true
-	})
-
-	protectSocketFD = func(fd int) bool {
-		return ProtectSocket(fd)
-	}
-}
 
 func resetFDReadyChannel() {
 	androidMu.Lock()
@@ -796,7 +685,7 @@ func (v *VPNServiceManager) reportTunDone(err error) {
 // （系统回收或任务清除）时通过 JNI 调用。
 //
 // 背景：Java 侧 sInstance 在 Service 重建后会指向新实例，而 Go 侧 activeVPN
-// 仍指向旧会话的 manager，导致 protectFd 调用失效实例、tun2socks 在过期 fd 上
+// 仍指向旧会话的 manager，导致 tun2socks 在过期 fd 上
 // 继续运行。此函数检测并纠正该不同步：若 Go 侧仍在运行但 Java 侧已销毁，
 // 则清除 activeVPN、重置 fd 通道并停止 tun2socks。
 func notifyServiceDestroyed() {
@@ -935,29 +824,4 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env ui
 		v.notifyStateChange()
 		v.mu.Unlock()
 	}
-}
-
-// RegisterProtectCallback registers a callback function from Java/Kotlin to protect socket fds via VpnService.protect(fd).
-func RegisterProtectCallback(fn func(int) bool) {
-	protectFunc = fn
-}
-
-// ProtectSocket calls the registered protect function to exempt a socket FD from VPN routing.
-//
-//export ProtectSocket
-func ProtectSocket(fd int) bool {
-	if protectFunc != nil {
-		success := protectFunc(fd)
-		// emitLog("[Android-VPN] ProtectSocket fd=%d, success=%v", fd, success)
-		return success
-	}
-	emitLog("[Android-VPN] ProtectSocket fd=%d, no protect callback registered", fd)
-	return false
-}
-
-// JNI export for Java-side socket protection registration if needed
-//
-//export Java_com_gzjjjfree_goout_GoOutVpnService_nativeRegisterProtect
-func Java_com_gzjjjfree_goout_GoOutVpnService_nativeRegisterProtect(env uintptr, thiz uintptr) {
-	emitLog("[Android-JNI] nativeRegisterProtect called")
 }

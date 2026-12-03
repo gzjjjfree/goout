@@ -67,8 +67,6 @@ jobs:
           if ! command -v fyne >/dev/null 2>&1; then
             go install fyne.io/fyne/v2/cmd/fyne@latest
           fi
-          echo "🔧 切换 Android 平台专用的 v5-result 分支 (android-vpn-protect)..."
-          go get github.com/gzjjjfree/v5-result@android-vpn-protect
 
       - name: Build Android (Native Mode & Inject VpnService)
         env:

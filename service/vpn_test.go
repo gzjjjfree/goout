@@ -216,11 +216,3 @@ func TestSetGlobalServiceLogHook_Nil(t *testing.T) {
 	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
 	v.emitLog("should not panic")
 }
-
-func TestProtectDialerControl_DefaultProtectSocketFD(t *testing.T) {
-	// 默认 protectSocketFD 返回 true，ProtectDialerControl 应返回 nil
-	// 但需要一个真实的 syscall.RawConn，这里只验证默认 protectSocketFD 行为
-	if !protectSocketFD(0) {
-		t.Errorf("expected default protectSocketFD to return true")
-	}
-}

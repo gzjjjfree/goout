@@ -129,7 +129,6 @@ var (
 // GetManager 获取全局 V2rayManager 单例
 func GetManager(onLog func(string)) *V2rayManager {
 	managerOnce.Do(func() {
-		RegisterSocketProtect()
 		globalManager = &V2rayManager{
 			maxLogs: 200,
 			onLog:   onLog,
@@ -242,7 +241,6 @@ func formatConfigForLog(cfgBytes []byte) string {
 
 // Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）
 func (m *V2rayManager) Start(configJSON []byte) (err error) {
-	RegisterSocketProtect()
 	m.emitLog("Starting V2Ray core instance...")
 
 	m.mu.Lock()
