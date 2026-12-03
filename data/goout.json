@@ -29,6 +29,28 @@
                 "clients": null
             },
             "streamSettings": null
+        },
+        {
+            "tag": "all",
+            "port": 10910,
+            "listen": "127.0.0.1",
+            "protocol": "http",
+            "sniffing": {
+                "enabled": true,
+                "destOverride": [
+                    "http",
+                    "tls"
+                ],
+                "metadataOnly": false
+            },
+            "settings": {
+                "auth": "noauth",
+                "udp": true,
+                "ip": null,
+                "address": null,
+                "clients": null
+            },
+            "streamSettings": null
         }
     ],
     "outbounds": [

@@ -510,6 +510,7 @@ func SetExcludedApps(packageNames []string) error {
 type InstalledApp struct {
 	Name    string `json:"name"`
 	Package string `json:"package"`
+	System  bool   `json:"system"`
 }
 
 // GetInstalledApps 通过 JNI 获取已安装应用列表（名称+包名）。

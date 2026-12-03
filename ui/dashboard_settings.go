@@ -118,11 +118,41 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 
 	// 构建排除 APP 区域
 	var excludedScroll *container.Scroll
+	var showSystemAppsCheck *widget.Check
+	var allApps []service.InstalledApp
 	if runtime.GOOS == "android" {
 		// Android：加载已安装应用列表
 		excludedScroll = container.NewVScroll(container.NewVBox(
 			widget.NewLabel("正在加载已安装应用列表..."),
 		))
+
+		// 重建应用复选框列表（根据"显示系统应用"开关过滤）
+		rebuildAppList := func() {
+			showSystem := showSystemAppsCheck == nil || showSystemAppsCheck.Checked
+			checkBoxes := make([]fyne.CanvasObject, 0, len(allApps)+2)
+
+			// 显示系统应用开关
+			checkBoxes = append(checkBoxes, showSystemAppsCheck)
+
+			// GoOut 自身复选框
+			checkBoxes = append(checkBoxes, excludeSelfCheck)
+
+			// 已安装应用复选框（过滤系统应用）
+			for _, app := range allApps {
+				if app.System && !showSystem {
+					continue
+				}
+				chk, ok := appCheckMap[app.Package]
+				if !ok {
+					continue
+				}
+				checkBoxes = append(checkBoxes, chk)
+			}
+
+			excludedScroll.Content = container.NewVBox(checkBoxes...)
+			excludedScroll.Refresh()
+		}
+
 		// 异步加载应用列表
 		go func() {
 			apps, err := service.GetInstalledApps()
@@ -135,9 +165,16 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				return
 			}
 			fyne.Do(func() {
+				allApps = apps
+
 				// 构建复选框列表
 				appCheckMap = make(map[string]*widget.Check)
-				checkBoxes := make([]fyne.CanvasObject, 0, len(apps)+1)
+
+				// 显示系统应用开关（默认开启）
+				showSystemAppsCheck = widget.NewCheck("显示系统应用", func(checked bool) {
+					rebuildAppList()
+				})
+				showSystemAppsCheck.SetChecked(false)
 
 				// GoOut 自身复选框
 				excludeSelfCheck = widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
@@ -149,9 +186,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 						break
 					}
 				}
-				checkBoxes = append(checkBoxes, excludeSelfCheck)
 
-				// 已安装应用复选框
+				// 已安装应用复选框（全部创建，过滤由 rebuildAppList 负责）
 				for _, app := range apps {
 					pkg := app.Package
 					name := app.Name
@@ -169,11 +205,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 						}
 					}
 					appCheckMap[pkg] = chk
-					checkBoxes = append(checkBoxes, chk)
 				}
 
-				excludedScroll.Content = container.NewVBox(checkBoxes...)
-				excludedScroll.Refresh()
+				rebuildAppList()
 			})
 		}()
 	}

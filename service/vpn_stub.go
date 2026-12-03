@@ -44,6 +44,7 @@ func SetExcludedApps(packageNames []string) error {
 type InstalledApp struct {
 	Name    string `json:"name"`
 	Package string `json:"package"`
+	System  bool   `json:"system"`
 }
 
 // GetInstalledApps 在非 Android 平台返回空列表。

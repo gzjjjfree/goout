@@ -139,7 +139,7 @@ public class GoOutVpnService extends VpnService {
 
     /**
      * 获取已安装应用列表，返回 JSON 字符串。
-     * 格式: [{"name":"应用名","package":"包名"}, ...]
+     * 格式: [{"name":"应用名","package":"包名","system":true/false}, ...]
      * 返回所有已安装的应用（含系统应用），仅排除本应用。
      */
     public static String getInstalledApps(Context context) {
@@ -164,9 +164,10 @@ public class GoOutVpnService extends VpnService {
                     label = app.packageName;
                 }
                 if (label == null || label.trim().isEmpty()) label = app.packageName;
+                boolean isSystem = (app.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
                 if (!first) json.append(",");
                 first = false;
-                json.append("{\"name\":\"").append(escapeJson(label)).append("\",\"package\":\"").append(escapeJson(app.packageName)).append("\"}");
+                json.append("{\"name\":\"").append(escapeJson(label)).append("\",\"package\":\"").append(escapeJson(app.packageName)).append("\",\"system\":").append(isSystem ? "true" : "false").append("}");
             }
             json.append("]");
             return json.toString();

@@ -56,6 +56,7 @@ func SetExcludedApps(packageNames []string) error {
 type InstalledApp struct {
 	Name    string `json:"name"`
 	Package string `json:"package"`
+	System  bool   `json:"system"`
 }
 
 // GetInstalledApps 在 macOS 上返回空列表。
