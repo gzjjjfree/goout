@@ -97,11 +97,6 @@
         "rules": [
             {
                 "type": "field",
-                "outboundTag": "direct",
-                "port": 53
-            },
-            {
-                "type": "field",
                 "balancerTag": "cdn-balancer-proxy",
                 "domain": [
                     "geosite:geolocation-!cn"
