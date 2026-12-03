@@ -117,32 +117,20 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	}
 
 	// 构建排除 APP 区域
-	var excludedAppsSection fyne.CanvasObject
+	var excludedScroll *container.Scroll
 	if runtime.GOOS == "android" {
 		// Android：加载已安装应用列表
-		excludedAppsSection = container.NewVBox(
-			widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		excludedScroll = container.NewVScroll(container.NewVBox(
 			widget.NewLabel("正在加载已安装应用列表..."),
-		)
+		))
 		// 异步加载应用列表
 		go func() {
 			apps, err := service.GetInstalledApps()
 			if err != nil {
 				log.Printf("[Settings] GetInstalledApps error: %v", err)
 				fyne.Do(func() {
-					excludedAppsSection = container.NewVBox(
-						widget.NewLabelWithStyle("排除 APP 包名", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-						widget.NewLabel("加载应用列表失败: " + err.Error()),
-					)
-					if mainTabContainer != nil {
-						mainTabContainer.Objects = []fyne.CanvasObject{
-							widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-							mainForm,
-							widget.NewSeparator(),
-							excludedAppsSection,
-						}
-						mainTabContainer.Refresh()
-					}
+					excludedScroll.Content = widget.NewLabel("加载应用列表失败: " + err.Error())
+					excludedScroll.Refresh()
 				})
 				return
 			}
@@ -184,36 +172,21 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					checkBoxes = append(checkBoxes, chk)
 				}
 
-				// 滚动容器
-				scroll := container.NewVScroll(container.NewVBox(checkBoxes...))
-				scroll.SetMinSize(fyne.NewSize(400, 200))
-
-				excludedAppsSection = container.NewVBox(
-					widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-					scroll,
-				)
-				// 更新 mainTab
-				if mainTabContainer != nil {
-					mainTabContainer.Objects = []fyne.CanvasObject{
-						widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-						mainForm,
-						widget.NewSeparator(),
-						excludedAppsSection,
-					}
-					mainTabContainer.Refresh()
-				}
+				excludedScroll.Content = container.NewVBox(checkBoxes...)
+				excludedScroll.Refresh()
 			})
 		}()
 	}
 
 	// 构建主设置 tab：仅 Android 显示排除 APP 区域
 	if runtime.GOOS == "android" {
-		mainTabContainer = container.NewVBox(
+		header := container.NewVBox(
 			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			mainForm,
 			widget.NewSeparator(),
-			excludedAppsSection,
+			widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		)
+		mainTabContainer = container.NewBorder(header, nil, nil, nil, excludedScroll)
 	} else {
 		mainTabContainer = container.NewVBox(
 			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -260,6 +233,12 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			if pr, ok := inboundMap["protocol"].(string); ok {
 				protoEntry.SetText(pr)
 			}
+			if runtime.GOOS == "android" {
+				// Android 下入站协议恒定为 socks，不可更改
+				protoEntry.SetText("socks")
+				protoEntry.Disable()
+				inboundMap["protocol"] = "socks"
+			}
 
 			idx := i
 			delBtn := widget.NewButton("删除此入站", func() {
@@ -290,7 +269,13 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			}
 			listenEntry.OnChanged = func(s string) { inboundMap["listen"] = s }
-			protoEntry.OnChanged = func(s string) { inboundMap["protocol"] = s }
+			protoEntry.OnChanged = func(s string) {
+				if runtime.GOOS == "android" {
+					inboundMap["protocol"] = "socks"
+					return
+				}
+				inboundMap["protocol"] = s
+			}
 
 			inboundsContainer.Add(box)
 		}
@@ -1070,6 +1055,12 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	dialogContent := container.NewBorder(nil, bottomContainer, nil, nil, tabs)
 
 	d = dialog.NewCustom("系统与代理设置", "关闭", dialogContent, w)
-	d.Resize(fyne.NewSize(550, 700))
+	// 全屏高度：使用父窗口高度作为对话框高度
+	parentSize := w.Canvas().Size()
+	dialogHeight := parentSize.Height
+	if dialogHeight <= 0 {
+		dialogHeight = 700
+	}
+	d.Resize(fyne.NewSize(550, dialogHeight))
 	d.Show()
 }
