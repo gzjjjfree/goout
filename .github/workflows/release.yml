@@ -427,64 +427,8 @@ jobs:
           name: windows-exe
           path: GoOut.exe
 
-  build-linux:
-    if: ${{ github.event_name == 'push' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'linux' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.4"
-
-      - name: Cache Fyne CLI Binary
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin
-          key: ${{ runner.os }}-fyne-cli-v2
-          restore-keys: |
-            ${{ runner.os }}-fyne-cli-
-
-      - name: Install Fyne CLI
-        run: |
-          export PATH="$HOME/go/bin:$(go env GOPATH)/bin:$PATH"
-          if ! command -v fyne >/dev/null 2>&1; then
-            go install fyne.io/fyne/v2/cmd/fyne@latest
-          fi
-
-      - name: Install Linux Graphics Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
-
-      - name: Build Linux Binary
-        run: |
-          export PATH="$HOME/go/bin:$(go env GOPATH)/bin:$PATH"
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            RAW_VERSION="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            RAW_VERSION="${GITHUB_REF#refs/tags/}"
-          else
-            RAW_VERSION=$(git describe --tags --always 2>/dev/null || echo "1.0.0")
-          fi
-          CLEAN_VERSION=$(echo "$RAW_VERSION" | sed 's/^v//' | sed 's/-.*//')
-          if [ -z "$CLEAN_VERSION" ] || ! [[ "$CLEAN_VERSION" =~ ^[0-9]+\.[0-9]+ ]]; then
-            CLEAN_VERSION="1.0.0"
-          fi
-          go build -ldflags="-X github.com/gzjjjfree/goout/ui.Version=$CLEAN_VERSION" -o GoOut_linux_amd64 main.go
-
-      - name: Upload Linux Binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-binary
-          path: GoOut_linux_amd64
-
   create-release:
-    needs: [build-android, build-macos, build-windows, build-linux]
+    needs: [build-android, build-macos, build-windows]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -500,7 +444,6 @@ jobs:
           cp android-apk/GoOut_Native.aab release_assets/GoOut.aab 2>/dev/null || true
           cp macos-app/*.zip release_assets/ 2>/dev/null || true
           cp windows-exe/GoOut.exe release_assets/GoOut_Windows_x64.exe 2>/dev/null || true
-          cp linux-binary/GoOut_linux_amd64 release_assets/GoOut_Linux_amd64 2>/dev/null || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
