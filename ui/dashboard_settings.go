@@ -180,12 +180,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				excludeSelfCheck = widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
 					// 复选框状态变化时，无需同步（getExcludedApps 会读取当前状态）
 				})
-				for _, app := range cfg.ExcludedApps {
-					if strings.TrimSpace(app) == "com.gzjjjfree.goout" {
-						excludeSelfCheck.SetChecked(true)
-						break
-					}
-				}
+				// 默认勾选自身包名；用户可手动取消勾选
+				excludeSelfCheck.SetChecked(true)
 
 				// 已安装应用复选框（全部创建，过滤由 rebuildAppList 负责）
 				for _, app := range apps {
@@ -250,6 +246,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			if !ok {
 				continue
 			}
+	
+			// 屏蔽 tag=all 的入站设置（全流量代理入站），不在 UI 中显示
+			if t, ok := inboundMap["tag"].(string); ok && t == "all" {
+				continue
+			}
 
 			tagEntry := widget.NewEntry()
 			if t, ok := inboundMap["tag"].(string); ok {
@@ -300,6 +301,23 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			portEntryItem.OnChanged = func(s string) {
 				if pi, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && pi > 0 {
 					inboundMap["port"] = pi
+					// 10910 为全流量代理入站（tag=all）的端口，其他入站不应占用
+					if pi == 10910 {
+						allPort := false
+						for _, it := range getInboundsList() {
+							if m, ok := it.(map[string]interface{}); ok {
+								if t, ok := m["tag"].(string); ok && t == "all" {
+									if p := util.ParsePortToInt(m["port"]); p == 10910 {
+										allPort = true
+										break
+									}
+								}
+							}
+						}
+						if allPort {
+							dialog.ShowError(fmt.Errorf("10910 端口已被全流量代理入站（tag=all）占用，此端口为全流量代理，请勿在其他入站中使用。"), w)
+						}
+					}
 				}
 			}
 			listenEntry.OnChanged = func(s string) { inboundMap["listen"] = s }
@@ -816,6 +834,29 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			})
 
+			upBtn := widget.NewButton("↑ 上移一位", func() {
+				lst := getRulesList()
+				if idx > 0 && idx < len(lst) {
+					lst[idx-1], lst[idx] = lst[idx], lst[idx-1]
+					routingMap["rules"] = lst
+					updateRulesUI()
+				}
+			})
+			if idx == 0 {
+				upBtn.Disable()
+			}
+			dnBtn := widget.NewButton("↓ 下移一位", func() {
+				lst := getRulesList()
+				if idx >= 0 && idx < len(lst)-1 {
+					lst[idx+1], lst[idx] = lst[idx], lst[idx+1]
+					routingMap["rules"] = lst
+					updateRulesUI()
+				}
+			})
+			if idx >= len(getRulesList())-1 {
+				dnBtn.Disable()
+			}
+
 			outboundTagEntry.OnChanged = func(s string) { rMap["outboundTag"] = s }
 			balancerTagEntry.OnChanged = func(s string) { rMap["balancerTag"] = s }
 			portEntry.OnChanged = func(s string) {
@@ -874,7 +915,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					&widget.FormItem{Text: "Domain(每行一个)", Widget: domEntry},
 					&widget.FormItem{Text: "IP(每行一个)", Widget: ipEntry},
 				),
-				delBtn,
+				container.NewHBox(upBtn, dnBtn, delBtn),
 				widget.NewSeparator(),
 			))
 		}

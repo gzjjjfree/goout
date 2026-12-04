@@ -94,10 +94,7 @@
         },
         {
             "protocol": "freedom",
-            "tag": "direct",
-            "settings": {
-                "domainStrategy": "UseIP"
-            }
+            "tag": "direct"
         },
         {
             "protocol": "blackhole",
@@ -117,6 +114,13 @@
             }
         ],
         "rules": [
+            {
+                "type": "field",
+                "balancerTag": "cdn-balancer-proxy",
+                "inboundTag": [
+                    "all"
+                ]
+            },
             {
                 "type": "field",
                 "balancerTag": "cdn-balancer-proxy",
