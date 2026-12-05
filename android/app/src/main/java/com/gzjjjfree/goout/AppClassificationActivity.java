@@ -23,8 +23,6 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.TabHost;
-import android.widget.TabWidget;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -37,7 +35,12 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 应用分类设置界面（四栏 Tab 布局，纯 Android 原生 View，无 Jetpack 依赖）。
+ * 应用分类设置界面（四栏标签布局，纯 Android 原生 View，无 Jetpack 依赖）。
+ *
+ * <p>布局风格仿 Fyne 主界面 AppTabs：顶部为一行等宽标签（选中项蓝色文字 +
+ * 底部 2dp 蓝色指示条），点击标签时下方内容区只显示该栏的应用列表，
+ * 其余栏隐藏（VISIBLE/GONE 切换，各栏 View 常驻内容容器，
+ * 因此搜索词、列表数据与滚动位置在切换后自然保留）。
  *
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
@@ -72,11 +75,28 @@ public class AppClassificationActivity extends Activity
     private static final int TAB_MAYBE_PROXY = 1;
     private static final int TAB_NEVER_PROXY = 2;
     private static final int TAB_SYSTEM = 3;
+    private static final int TAB_COUNT = 4;
+
+    /** 仿 Fyne AppTabs 配色：选中蓝色 / 未选中灰色 / 底部指示条。 */
+    private static final String TAB_ACTIVE_COLOR = "#1976D2";
+    private static final String TAB_INACTIVE_COLOR = "#757575";
+    private static final String TAB_INDICATOR_COLOR = "#1976D2";
 
     private AppClassificationViewModel viewModel;
-    private TabHost tabHost;
-    private TabWidget tabWidget;
+    /** 当前选中的标签索引（替代原 TabHost.getCurrentTab()）。 */
+    private int currentTab = TAB_OVERVIEW;
+    /** 顶部标签行容器（4 个标签 TextView）。 */
+    private LinearLayout tabRow;
+    /** 标签文字视图数组（用于切换选中样式）。 */
+    private TextView[] tabLabels = new TextView[TAB_COUNT];
+    /** 标签底部指示条视图数组。 */
+    private View[] tabIndicators = new View[TAB_COUNT];
+    /** 内容容器：同一时刻只显示当前栏的 View。 */
     private FrameLayout tabContentFrame;
+    /** 每栏内容 View（切换 VISIBLE/GONE，保留滚动位置与搜索词）。 */
+    private View[] tabContents = new View[TAB_COUNT];
+    /** 每栏 ListView 的滚动位置缓存（切换标签时恢复）。 */
+    private int[] tabScrollPositions = new int[TAB_COUNT];
 
     // 每栏的列表与搜索框
     private ListViewEx[] listViews = new ListViewEx[4];
@@ -150,32 +170,31 @@ public class AppClassificationActivity extends Activity
         subtitle.setPadding(dp(16), 0, dp(16), dp(8));
         root.addView(subtitle, lpMatchWrap());
 
-        // TabHost（四栏）
-        tabHost = new TabHost(this);
+        // 顶部标签行 + 下方内容区（仿 Fyne AppTabs 风格：
+        // 选中项蓝色文字 + 底部指示条，点击标签时下方只显示该栏内容）
         LinearLayout tabHostWrapper = new LinearLayout(this);
         tabHostWrapper.setOrientation(LinearLayout.VERTICAL);
         tabHostWrapper.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        tabHost.setup();
-        // TabWidget 默认允许横向滚动（四个 Tab 标签在窄屏上可能超宽）。
-        // 这里禁用横向滚动，避免产生不必要的左右滚动条；
-        // 标签宽度由 createTabIndicator 中的 weight=1 均分保证。
-        TabWidget tw = tabHost.getTabWidget();
-        tw.setHorizontalScrollBarEnabled(false);
+        // 标签行：4 个等宽标签，底部带 1dp 分隔线
+        tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setBackgroundColor(Color.WHITE);
+        tabRow.setElevation(dp(2));
 
-        // Tab 内容容器
+        // 内容容器：同一时刻只显示当前栏
         tabContentFrame = new FrameLayout(this);
         tabContentFrame.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 构建四个 Tab
+        // 构建四个栏内容并注册标签
         addTab(TAB_OVERVIEW, "总览", buildOverviewTab());
         addTab(TAB_MAYBE_PROXY, "可能代理", buildCategoryTab(TAB_MAYBE_PROXY));
         addTab(TAB_NEVER_PROXY, "不可能代理", buildCategoryTab(TAB_NEVER_PROXY));
         addTab(TAB_SYSTEM, "系统应用", buildCategoryTab(TAB_SYSTEM));
 
-        tabHostWrapper.addView(tabHost);
+        tabHostWrapper.addView(tabRow);
         tabHostWrapper.addView(tabContentFrame);
         root.addView(tabHostWrapper, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -221,51 +240,120 @@ public class AppClassificationActivity extends Activity
         contentRoot.addView(snackbarContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         setContentView(contentRoot);
+
+        // 初始显示第一栏并刷新标签样式
+        switchTab(TAB_OVERVIEW);
+        updateTabStyles();
     }
 
+    /**
+     * 注册一个标签：在顶部标签行添加「标签文字 + 计数徽标 + 底部指示条」，
+     * 并把栏内容加入内容容器（初始隐藏，切换时显示）。
+     * 仿 Fyne AppTabs 风格：选中项蓝色文字 + 底部 2dp 蓝色指示条。
+     */
     private void addTab(int index, String label, View content) {
-        TabHost.TabSpec spec = tabHost.newTabSpec("tab" + index)
-                .setIndicator(createTabIndicator(label, index))
-                .setContent(tab -> content);
-        tabHost.addTab(spec);
-    }
+        // 标签单元格：垂直排列（文字行 + 底部指示条），宽度均分标签行
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final int tabIndex = index;
+        cell.setOnClickListener(v -> switchTab(tabIndex));
 
-    /** 自定义 Tab 指示器：标签 + 计数徽标。 */
-    private View createTabIndicator(String label, int tabIndex) {
-        LinearLayout indicator = new LinearLayout(this);
-        indicator.setOrientation(LinearLayout.HORIZONTAL);
-        indicator.setGravity(Gravity.CENTER);
-        indicator.setPadding(dp(4), dp(8), dp(4), dp(8));
-        // 指示器宽度均分 TabWidget，避免标签文字把容器撑宽产生横向滚动。
-        indicator.setLayoutParams(new TabWidget.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        // 文字行：标签文字 + 计数徽标，水平居中
+        LinearLayout textRow = new LinearLayout(this);
+        textRow.setOrientation(LinearLayout.HORIZONTAL);
+        textRow.setGravity(Gravity.CENTER);
+        textRow.setPadding(dp(4), dp(10), dp(4), dp(6));
 
         TextView text = new TextView(this);
         text.setText(label);
-        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         text.setSingleLine(true);
         text.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        indicator.addView(text, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        textRow.addView(text, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView badge = new TextView(this);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         badge.setTextColor(Color.WHITE);
         badge.setGravity(Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(dp(9));
-        bg.setColor(Color.parseColor("#6200EE"));
+        bg.setCornerRadius(dp(8));
+        bg.setColor(Color.parseColor(TAB_ACTIVE_COLOR));
         badge.setBackground(bg);
-        int padH = dp(6);
+        int padH = dp(5);
         badge.setPadding(padH, 0, padH, 0);
         LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(18));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(16));
         badgeLp.setMargins(dp(4), 0, 0, 0);
-        indicator.addView(badge, badgeLp);
+        textRow.addView(badge, badgeLp);
 
-        countBadges[tabIndex] = badge;
-        return indicator;
+        cell.addView(textRow);
+
+        // 底部指示条：选中时可见（2dp 蓝色），未选中时透明占位
+        View indicator = new View(this);
+        indicator.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
+        indicator.setBackgroundColor(Color.TRANSPARENT);
+        cell.addView(indicator);
+
+        tabRow.addView(cell);
+        tabLabels[index] = text;
+        tabIndicators[index] = indicator;
+        countBadges[index] = badge;
+
+        // 栏内容加入内容容器，初始隐藏
+        content.setVisibility(View.GONE);
+        tabContents[index] = content;
+        tabContentFrame.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /**
+     * 切换标签：保存当前栏滚动位置 → 隐藏旧栏 → 显示新栏 → 恢复新栏滚动位置。
+     * 各栏内容 View 始终存在于内容容器中（仅切换 VISIBLE/GONE），
+     * 因此搜索词、列表数据、滚动位置在切换后自然保留。
+     */
+    private void switchTab(int index) {
+        if (index < 0 || index >= TAB_COUNT || index == currentTab) {
+            return;
+        }
+        // 保存旧栏滚动位置
+        if (listViews[currentTab] != null) {
+            tabScrollPositions[currentTab] = listViews[currentTab].getFirstVisiblePosition();
+        }
+        // 隐藏旧栏、显示新栏
+        if (tabContents[currentTab] != null) {
+            tabContents[currentTab].setVisibility(View.GONE);
+        }
+        currentTab = index;
+        if (tabContents[currentTab] != null) {
+            tabContents[currentTab].setVisibility(View.VISIBLE);
+        }
+        // 恢复新栏滚动位置
+        if (listViews[currentTab] != null) {
+            listViews[currentTab].setSelection(tabScrollPositions[currentTab]);
+        }
+        updateTabStyles();
+        updateSelectionUi();
+    }
+
+    /** 刷新标签行样式：选中项蓝色文字 + 蓝色指示条，未选中灰色 + 透明。 */
+    private void updateTabStyles() {
+        for (int i = 0; i < TAB_COUNT; i++) {
+            boolean active = (i == currentTab);
+            if (tabLabels[i] != null) {
+                tabLabels[i].setTextColor(Color.parseColor(
+                        active ? TAB_ACTIVE_COLOR : TAB_INACTIVE_COLOR));
+            }
+            if (tabIndicators[i] != null) {
+                tabIndicators[i].setBackgroundColor(Color.parseColor(
+                        active ? TAB_INDICATOR_COLOR : Color.TRANSPARENT));
+            }
+        }
     }
 
     /** 第一栏：总览（带分流操作提示）。 */
@@ -662,12 +750,12 @@ public class AppClassificationActivity extends Activity
     }
 
     private void onToggleSelectAll(boolean selectAll) {
-        int currentTab = tabHost.getCurrentTab();
+        int tab = currentTab;
         List<String> pkgs = new ArrayList<>();
-        for (AppClassificationViewModel.AppItem item : getCurrentItems(currentTab)) {
+        for (AppClassificationViewModel.AppItem item : getCurrentItems(tab)) {
             pkgs.add(item.packageName);
         }
-        if (currentTab == TAB_OVERVIEW) {
+        if (tab == TAB_OVERVIEW) {
             viewModel.toggleSelectAll(pkgs, selectAll);
         } else {
             // 分类栏的全选/反选作用于勾选状态
@@ -832,7 +920,6 @@ public class AppClassificationActivity extends Activity
 
     private void updateSelectionUi() {
         Set<String> sel = viewModel.getSelection();
-        int currentTab = tabHost != null ? tabHost.getCurrentTab() : TAB_OVERVIEW;
         if (currentTab == TAB_OVERVIEW) {
             selectionInfo.setText(sel.isEmpty() ? "未选择应用" : "已选择 " + sel.size() + " 个应用");
             btnMoveToMaybe.setEnabled(!sel.isEmpty());

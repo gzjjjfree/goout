@@ -113,7 +113,7 @@ boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
 ```
 ┌─────────────────────────────────────────────────────────┐
 │ AppClassificationActivity（UI 层）                       │
-│  - TabHost 四栏（总览/可能代理/不可能代理/系统应用）        │
+│  - 顶部标签行（仿 Fyne AppTabs）+ 下方内容区切换           │
 │  - 每栏：搜索框 + ListView + 计数徽标 + 空状态            │
 │  - 底部操作栏：多选分流 / 全选反选 / 应用白名单            │
 │  - 长按快捷菜单 / Snackbar 撤销                          │
@@ -155,6 +155,24 @@ boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
 
 > **为什么全量重算而非增量？** 数百条应用的内存分桶是 O(n) 操作（< 1ms），
 > 全量重算保证不变量绝对成立，避免增量更新的边界 bug（如"移回总览后徽标未更新"）。
+
+### 4.2.1 标签栏布局（仿 Fyne AppTabs 风格）
+
+界面顶部为一行等宽标签（`LinearLayout` 水平排列，每个标签 `weight=1` 均分宽度），
+样式与 Go 主界面 `ui/dashboard_settings.go` 的 `container.NewAppTabs` 一致：
+选中项蓝色文字（`#1976D2`）+ 底部 2dp 蓝色指示条，未选中灰色（`#757575`）+ 透明指示条。
+点击标签时，下方内容区只显示该栏的应用列表，其余栏隐藏。
+
+实现要点（`AppClassificationActivity`）：
+
+- **不使用 `TabHost`/`TabWidget`**：改为自定义标签行（`tabRow`）+ 内容容器（`tabContentFrame`），
+  避免 `TabWidget` 默认样式干扰与窄屏横向滚动问题。
+- **切换机制**：`switchTab(index)` 保存旧栏 `ListView` 滚动位置 → 旧栏 `View.GONE` →
+  新栏 `View.VISIBLE` → 恢复新栏滚动位置 → 刷新标签样式（`updateTabStyles()`）。
+- **状态保留**：四栏内容 View 常驻内容容器（仅切换可见性），因此搜索词、列表数据、
+  滚动位置在切换后自然保留，无需额外缓存。
+- **计数徽标**：每个标签右侧显示该栏应用数（`updateTabBadge()`），为 0 时隐藏。
+- **底部操作栏**：总览栏显示分流按钮（→可能代理 / →不可能代理），分类栏显示「← 移回总览」。
 
 ### 4.3 懒加载与性能
 
@@ -299,7 +317,7 @@ service.SetProxyApps(proxyApps)
 | `android/app/src/main/java/com/gzjjjfree/goout/AppClassificationStore.java` | 分类与勾选状态持久化（SharedPreferences + JSON） |
 | `android/app/src/main/java/com/gzjjjfree/goout/AppScanner.java` | 应用扫描 + 系统应用判定 |
 | `android/app/src/main/java/com/gzjjjfree/goout/AppClassificationViewModel.java` | ViewModel：四栏快照计算 + 用户操作入口 |
-| `android/app/src/main/java/com/gzjjjfree/goout/AppClassificationActivity.java` | 四栏 Tab UI（纯原生 View） |
+| `android/app/src/main/java/com/gzjjjfree/goout/AppClassificationActivity.java` | 四栏标签 UI（仿 Fyne AppTabs，纯原生 View） |
 | `android/app/src/main/java/com/gzjjjfree/goout/GoOutVpnService.java` | 新增 `getProxyAppsJson` / `openAppClassification` JNI 桥接 |
 | `service/vpn_android.go` | 新增 `androidGetProxyAppsJson` / `androidOpenAppClassification` C 桥接 + Go 封装 |
 | `ui/dashboard_settings.go` | 新增「应用代理设置」按钮 + 白名单优先级逻辑 |
