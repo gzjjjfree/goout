@@ -278,6 +278,19 @@ jobs:
             ET.SubElement(intent_filter, "action", {f"{{{ANDROID_NS}}}name": "android.net.VpnService"})
             print("manifest 已注入 service")
 
+          # 3. 注入 QUERY_ALL_PACKAGES 权限（Android 11+ 包可见性要求，
+          #    否则 getInstalledApplications(0) 只能看到极少数包）
+          perm_attr = f"{{{ANDROID_NS}}}name"
+          has_perm = any(
+            p.attrib.get(perm_attr, "") == "android.permission.QUERY_ALL_PACKAGES"
+            for p in root.findall("uses-permission")
+          )
+          if not has_perm:
+            ET.SubElement(root, "uses-permission", {perm_attr: "android.permission.QUERY_ALL_PACKAGES"})
+            print("manifest 已注入 QUERY_ALL_PACKAGES 权限")
+          else:
+            print("manifest 已有 QUERY_ALL_PACKAGES 权限，跳过")
+
           if hasattr(ET, "indent"):
             ET.indent(tree, space="    ")
 

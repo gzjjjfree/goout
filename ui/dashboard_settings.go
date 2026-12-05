@@ -189,7 +189,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				// 构建复选框列表
 				appCheckMap = make(map[string]*widget.Check)
 
-				// 显示系统应用开关（默认开启）
+				// 显示系统应用开关（默认关闭，仅显示用户安装的应用）
 				showSystemAppsCheck = widget.NewCheck("显示系统应用", func(checked bool) {
 					rebuildAppList()
 				})
