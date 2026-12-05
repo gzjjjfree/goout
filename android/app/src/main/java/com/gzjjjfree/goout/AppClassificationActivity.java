@@ -351,7 +351,7 @@ public class AppClassificationActivity extends Activity
             }
             if (tabIndicators[i] != null) {
                 tabIndicators[i].setBackgroundColor(Color.parseColor(
-                        active ? TAB_INDICATOR_COLOR : Color.TRANSPARENT));
+                        active ? TAB_INDICATOR_COLOR : "#00000000"));
             }
         }
     }
