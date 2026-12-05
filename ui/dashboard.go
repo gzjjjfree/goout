@@ -392,8 +392,22 @@ func SetupDashboard(w fyne.Window) {
 				// Android：启动 VPN 前设置代理 APP 包名列表（白名单模式）
 				// 注意：必须始终调用 SetProxyApps（包括空列表），以清空 Java 侧可能残留的旧白名单。
 				// 如果只在 len > 0 时调用，用户取消勾选后 Java 侧仍保留旧值，导致白名单"卡住"。
+				//
+				// 白名单来源优先级：
+				// 1. 四栏界面（AppClassificationStore）持久化的白名单——用户分类勾选的最终结果；
+				// 2. 设置对话框中临时勾选的 cfg.ProxyApps。
+				// 若持久化白名单非空，优先使用它，保证分类界面的勾选状态在 VPN 启动时生效。
 				if runtime.GOOS == "android" {
-					if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
+					proxyApps := cfg.ProxyApps
+					persistedJson, perr := service.GetProxyAppsJson()
+					if perr == nil && persistedJson != "" && persistedJson != "[]" {
+						var persisted []string
+						if jsonErr := json.Unmarshal([]byte(persistedJson), &persisted); jsonErr == nil && len(persisted) > 0 {
+							proxyApps = persisted
+							log.Printf("[Dashboard] Using persisted whitelist from AppClassificationStore (%d apps)", len(persisted))
+						}
+					}
+					if err := service.SetProxyApps(proxyApps); err != nil {
 						log.Printf("[Dashboard] SetProxyApps warning: %v", err)
 					}
 				}

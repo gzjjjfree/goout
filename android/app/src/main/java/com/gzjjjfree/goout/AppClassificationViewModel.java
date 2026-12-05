@@ -1,0 +1,433 @@
+package com.gzjjjfree.goout;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 应用分类模块的"ViewModel"（Java 版，对应 Kotlin Jetpack Compose 架构中的 ViewModel 角色）。
+ *
+ * <p>架构说明：
+ * <ul>
+ *   <li>本项目 APK 由 Fyne/Go 构建流程注入单个 classes.dex，无法引入 Jetpack/Compose 依赖，
+ *       因此用纯 Java 实现等价的单向数据流：
+ *       <b>UI 事件 → ViewModel 方法 → Store 持久化 → 重新计算四栏快照 → 回调通知 UI</b>。</li>
+ *   <li>StateFlow 的等价物：{@link UiState} 不可变快照 + {@link Listener} 回调
+ *       （主线程分发）。UI 层只读取快照，不直接修改 Store。</li>
+ *   <li>扫描在后台线程执行（避免 ANR），完成后切回主线程回调。</li>
+ *   <li>懒加载/分页：UI 层按 {@link UiState} 中各栏列表的索引区间渲染
+ *       （RecyclerView 的 onLoadMore 模式），ViewModel 一次性提供完整列表，
+ *       数百条应用的过滤/排序在内存中完成（O(n log n)，无 IO）。</li>
+ * </ul>
+ *
+ * <p>四栏不变量（由 {@link #computeState()} 强制保证）：
+ * <pre>
+ *   总览栏 = 全部非系统应用集合 − 已在第二/三/四栏归类的应用集合
+ *   第二栏 = category == MAYBE_PROXY 的应用
+ *   第三栏 = category == NEVER_PROXY 的应用
+ *   第四栏 = 全部系统应用（无论是否已勾选）
+ *   白名单 = 二/三/四栏中 checked == true 的包名并集
+ * </pre>
+ */
+public final class AppClassificationViewModel {
+
+    // ------------------------------------------------------------------
+    // UI 状态模型（不可变快照）
+    // ------------------------------------------------------------------
+
+    /** 单个应用在某一栏中的展示条目。 */
+    public static final class AppItem {
+        public final String packageName;
+        public final String name;
+        public final boolean system;
+        public final boolean disabled;
+        public final long firstInstallTime;
+        public final long lastUpdateTime;
+        /** 是否勾选（进入白名单）。仅二/三/四栏有意义。 */
+        public final boolean checked;
+        /** 首次发现时间（用于"按安装时间排序"的兜底）。 */
+        public final long firstSeen;
+
+        public AppItem(String packageName, String name, boolean system, boolean disabled,
+                       long firstInstallTime, long lastUpdateTime, boolean checked, long firstSeen) {
+            this.packageName = packageName;
+            this.name = name;
+            this.system = system;
+            this.disabled = disabled;
+            this.firstInstallTime = firstInstallTime;
+            this.lastUpdateTime = lastUpdateTime;
+            this.checked = checked;
+            this.firstSeen = firstSeen;
+        }
+    }
+
+    /** 排序方式。 */
+    public enum SortMode {
+        /** 按应用名（不区分大小写）。 */
+        BY_NAME,
+        /** 按安装时间（新→旧）。 */
+        BY_INSTALL_TIME_DESC,
+        /** 按安装时间（旧→新）。 */
+        BY_INSTALL_TIME_ASC
+    }
+
+    /** 四栏 UI 状态快照。 */
+    public static final class UiState {
+        /** 第一栏：总览（未分类的非系统应用）。 */
+        public final List<AppItem> overview;
+        /** 第二栏：可能会进入代理。 */
+        public final List<AppItem> maybeProxy;
+        /** 第三栏：不可能进入代理。 */
+        public final List<AppItem> neverProxy;
+        /** 第四栏：系统应用。 */
+        public final List<AppItem> systemApps;
+        /** 最终白名单（二/三/四栏勾选并集），已排序。 */
+        public final List<String> whitelist;
+        /** 是否正在扫描。 */
+        public final boolean scanning;
+        /** 扫描错误信息（null 表示无错误）。 */
+        public final String scanError;
+
+        public UiState(List<AppItem> overview, List<AppItem> maybeProxy, List<AppItem> neverProxy,
+                       List<AppItem> systemApps, List<String> whitelist,
+                       boolean scanning, String scanError) {
+            this.overview = Collections.unmodifiableList(overview);
+            this.maybeProxy = Collections.unmodifiableList(maybeProxy);
+            this.neverProxy = Collections.unmodifiableList(neverProxy);
+            this.systemApps = Collections.unmodifiableList(systemApps);
+            this.whitelist = Collections.unmodifiableList(whitelist);
+            this.scanning = scanning;
+            this.scanError = scanError;
+        }
+
+        /** 各栏计数（用于 Tab 徽标）。 */
+        public int countOverview() { return overview.size(); }
+        public int countMaybeProxy() { return maybeProxy.size(); }
+        public int countNeverProxy() { return neverProxy.size(); }
+        public int countSystemApps() { return systemApps.size(); }
+    }
+
+    // ------------------------------------------------------------------
+    // 状态变更监听器
+    // ------------------------------------------------------------------
+
+    public interface Listener {
+        /** 在主线程回调。 */
+        void onStateChanged(UiState state);
+    }
+
+    // ------------------------------------------------------------------
+    // 内部状态
+    // ------------------------------------------------------------------
+
+    private final Context appContext;
+    private final AppClassificationStore store;
+    private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean scanning = new AtomicBoolean(false);
+
+    // 全量应用信息缓存（包名 -> AppEntry），扫描后填充
+    private volatile Map<String, AppScanner.AppEntry> appInfoCache = Collections.emptyMap();
+    // 当前排序方式与每栏独立搜索词（由 UI 层设置，影响 computeState 的输出顺序）
+    private volatile SortMode sortMode = SortMode.BY_NAME;
+    private final String[] tabSearchQueries = new String[4];
+    // 多选状态（包名集合），由 UI 层维护
+    private final Set<String> selection = Collections.synchronizedSet(new HashSet<>());
+
+    private volatile Listener listener;
+    private volatile UiState lastState;
+
+    public AppClassificationViewModel(Context context) {
+        this.appContext = context.getApplicationContext();
+        this.store = AppClassificationStore.getInstance(appContext);
+    }
+
+    public void setListener(Listener listener) {
+        this.listener = listener;
+    }
+
+    // ------------------------------------------------------------------
+    // 扫描与状态计算
+    // ------------------------------------------------------------------
+
+    /**
+     * 触发后台扫描：枚举已安装应用 → 同步分类存储（新应用登记/卸载清理）→ 重算四栏快照 → 回调。
+     * 重复调用时若上一次扫描未完成则忽略（防抖）。
+     */
+    public void refresh() {
+        if (!scanning.compareAndSet(false, true)) {
+            return;
+        }
+        emitState(buildState(true, null));
+        scanExecutor.execute(() -> {
+            String error = null;
+            try {
+                List<AppScanner.AppEntry> apps = AppScanner.scan(appContext);
+                Map<String, AppScanner.AppEntry> infoMap = new HashMap<>(apps.size());
+                for (AppScanner.AppEntry e : apps) {
+                    infoMap.put(e.packageName, e);
+                }
+                appInfoCache = infoMap;
+
+                Set<String> installed = AppScanner.extractPackageNames(apps);
+                Set<String> systemPkgs = AppScanner.extractSystemPackageNames(apps);
+                store.syncAfterScan(installed, systemPkgs);
+            } catch (Throwable t) {
+                error = t.getMessage() != null ? t.getMessage() : t.toString();
+                android.util.Log.e("AppClassificationVM", "refresh error", t);
+            }
+            final String finalError = error;
+            mainHandler.post(() -> {
+                scanning.set(false);
+                emitState(buildState(false, finalError));
+            });
+        });
+    }
+
+    /** 计算四栏快照（纯内存计算，可在任意线程调用）。 */
+    private UiState buildState(boolean isScanning, String scanError) {
+        Map<String, AppScanner.AppEntry> info = appInfoCache;
+        Map<String, AppClassificationStore.AppRecord> records = store.getAllRecords();
+
+        List<AppItem> overview = new ArrayList<>();
+        List<AppItem> maybeProxy = new ArrayList<>();
+        List<AppItem> neverProxy = new ArrayList<>();
+        List<AppItem> systemApps = new ArrayList<>();
+
+        for (Map.Entry<String, AppClassificationStore.AppRecord> e : records.entrySet()) {
+            String pkg = e.getKey();
+            AppClassificationStore.AppRecord rec = e.getValue();
+            if (rec == null) {
+                continue;
+            }
+            AppScanner.AppEntry info2 = info.get(pkg);
+            // 已卸载的应用（不在扫描缓存中）不出现在任何栏
+            if (info2 == null) {
+                continue;
+            }
+            AppItem item = new AppItem(
+                    pkg, info2.name, info2.system, info2.disabled,
+                    info2.firstInstallTime, info2.lastUpdateTime,
+                    rec.checked, rec.firstSeen);
+
+            switch (rec.category) {
+                case UNCLASSIFIED:
+                    // 不变量：系统应用永远不出现在总览栏
+                    if (!info2.system) {
+                        overview.add(item);
+                    }
+                    break;
+                case MAYBE_PROXY:
+                    maybeProxy.add(item);
+                    break;
+                case NEVER_PROXY:
+                    neverProxy.add(item);
+                    break;
+                case SYSTEM:
+                    systemApps.add(item);
+                    break;
+            }
+        }
+
+        // 兜底：扫描缓存中存在但存储中无记录的应用（理论上 syncAfterScan 已登记，
+        // 此处防御存储损坏/竞态）——系统应用归第四栏，普通应用归总览栏。
+        for (Map.Entry<String, AppScanner.AppEntry> e : info.entrySet()) {
+            if (records.containsKey(e.getKey())) {
+                continue;
+            }
+            AppScanner.AppEntry info2 = e.getValue();
+            AppItem item = new AppItem(
+                    info2.packageName, info2.name, info2.system, info2.disabled,
+                    info2.firstInstallTime, info2.lastUpdateTime,
+                    false, System.currentTimeMillis());
+            if (info2.system) {
+                systemApps.add(item);
+            } else {
+                overview.add(item);
+            }
+        }
+
+        applyFilterAndSort(overview, 0);
+        applyFilterAndSort(maybeProxy, 1);
+        applyFilterAndSort(neverProxy, 2);
+        applyFilterAndSort(systemApps, 3);
+
+        List<String> whitelist = new ArrayList<>(store.computeWhitelist());
+        Collections.sort(whitelist);
+
+        return new UiState(overview, maybeProxy, neverProxy, systemApps, whitelist,
+                isScanning, scanError);
+    }
+
+    /** 对单栏列表应用搜索过滤与排序（原地修改）。tabIndex: 0=总览 1=可能代理 2=不可能代理 3=系统应用 */
+    private void applyFilterAndSort(List<AppItem> list, int tabIndex) {
+        String q = (tabIndex >= 0 && tabIndex < tabSearchQueries.length) ? tabSearchQueries[tabIndex] : null;
+        if (q != null && !q.isEmpty()) {
+            String lower = q.toLowerCase();
+            list.removeIf(item ->
+                    !item.name.toLowerCase().contains(lower)
+                            && !item.packageName.toLowerCase().contains(lower));
+        }
+        switch (sortMode) {
+            case BY_INSTALL_TIME_DESC:
+                list.sort((a, b) -> Long.compare(b.firstInstallTime, a.firstInstallTime));
+                break;
+            case BY_INSTALL_TIME_ASC:
+                list.sort((a, b) -> Long.compare(a.firstInstallTime, b.firstInstallTime));
+                break;
+            case BY_NAME:
+            default:
+                list.sort((a, b) -> {
+                    int c = a.name.compareToIgnoreCase(b.name);
+                    return c != 0 ? c : a.packageName.compareTo(b.packageName);
+                });
+                break;
+        }
+    }
+
+    private void emitState(UiState state) {
+        lastState = state;
+        Listener l = listener;
+        if (l != null) {
+            l.onStateChanged(state);
+        }
+    }
+
+    /** 获取最近一次状态快照（可能为 null，表示尚未扫描）。 */
+    public UiState getLastState() {
+        return lastState;
+    }
+
+    // ------------------------------------------------------------------
+    // 用户操作（UI 事件入口）
+    // ------------------------------------------------------------------
+
+    /** 把应用从总览栏移入指定分类栏（分流操作）。 */
+    public void assignToCategory(List<String> packageNames, AppClassificationStore.Category category) {
+        if (packageNames == null || packageNames.isEmpty() || category == null) {
+            return;
+        }
+        Map<String, AppClassificationStore.Category> assignments = new HashMap<>();
+        for (String pkg : packageNames) {
+            assignments.put(pkg, category);
+        }
+        store.setCategoryBatch(assignments);
+        selection.removeAll(packageNames);
+        recomputeAndEmit();
+    }
+
+    /** 把应用移回总览栏（撤销分类）。 */
+    public void moveToOverview(List<String> packageNames) {
+        assignToCategory(packageNames, AppClassificationStore.Category.UNCLASSIFIED);
+    }
+
+    /** 切换单个应用的勾选状态（仅二/三/四栏有效）。 */
+    public void toggleChecked(String packageName) {
+        UiState s = lastState;
+        if (s == null) {
+            return;
+        }
+        boolean currentlyChecked = isCheckedInState(s, packageName);
+        store.setChecked(packageName, !currentlyChecked);
+        recomputeAndEmit();
+    }
+
+    /** 批量设置勾选状态（全选/反选）。 */
+    public void setCheckedBatch(List<String> packageNames, boolean checked) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            return;
+        }
+        Map<String, Boolean> checks = new HashMap<>();
+        for (String pkg : packageNames) {
+            checks.put(pkg, checked);
+        }
+        store.setCheckedBatch(checks);
+        recomputeAndEmit();
+    }
+
+    /** 当前栏内全选/反选（UI 层传入当前栏的包名列表）。 */
+    public void toggleSelectAll(List<String> packageNames, boolean selectAll) {
+        if (selectAll) {
+            selection.addAll(packageNames);
+        } else {
+            selection.removeAll(packageNames);
+        }
+    }
+
+    public Set<String> getSelection() {
+        return new HashSet<>(selection);
+    }
+
+    public void clearSelection() {
+        selection.clear();
+    }
+
+    /** 设置指定栏的搜索词（触发重新过滤）。tabIndex: 0=总览 1=可能代理 2=不可能代理 3=系统应用 */
+    public void setSearchQueryForTab(int tabIndex, String query) {
+        if (tabIndex < 0 || tabIndex >= tabSearchQueries.length) {
+            return;
+        }
+        tabSearchQueries[tabIndex] = query == null ? "" : query.trim();
+        recomputeAndEmit();
+    }
+
+    /** 设置排序方式（触发重新排序）。 */
+    public void setSortMode(SortMode mode) {
+        if (mode == null) {
+            return;
+        }
+        this.sortMode = mode;
+        recomputeAndEmit();
+    }
+
+    /**
+     * 计算当前白名单并同步到代理层（Go 侧 SetProxyApps）。
+     * 由 UI 层在"应用变更"时调用；返回白名单列表供日志/调试。
+     */
+    public List<String> applyWhitelist() {
+        UiState s = lastState;
+        List<String> whitelist = s != null ? s.whitelist : new ArrayList<>(store.computeWhitelist());
+        // 通过 JNI 桥接把白名单推送到 Go 侧（见 GoOutVpnService.setProxyApps）
+        GoOutVpnService.setProxyApps(whitelist);
+        return whitelist;
+    }
+
+    private boolean isCheckedInState(UiState s, String packageName) {
+        for (AppItem item : s.maybeProxy) {
+            if (item.packageName.equals(packageName)) {
+                return item.checked;
+            }
+        }
+        for (AppItem item : s.neverProxy) {
+            if (item.packageName.equals(packageName)) {
+                return item.checked;
+            }
+        }
+        for (AppItem item : s.systemApps) {
+            if (item.packageName.equals(packageName)) {
+                return item.checked;
+            }
+        }
+        return false;
+    }
+
+    private void recomputeAndEmit() {
+        emitState(buildState(false, null));
+    }
+
+    /** 释放后台线程池（Activity/页面销毁时调用）。 */
+    public void shutdown() {
+        scanExecutor.shutdown();
+    }
+}

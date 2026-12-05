@@ -52,6 +52,16 @@ func GetInstalledApps() ([]InstalledApp, error) {
 	return []InstalledApp{}, nil
 }
 
+// GetProxyAppsJson 在非 Android 平台返回空 JSON 数组（按 APP 代理仅 Android 支持）。
+func GetProxyAppsJson() (string, error) {
+	return "[]", nil
+}
+
+// OpenAppClassification 在非 Android 平台为 no-op（按 APP 代理设置界面仅 Android 支持）。
+func OpenAppClassification() error {
+	return nil
+}
+
 // StopVPN stops cross-platform TUN simulation.
 func (v *VPNServiceManager) StopVPN() error {
 	v.mu.Lock()

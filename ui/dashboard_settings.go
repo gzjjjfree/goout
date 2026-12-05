@@ -205,11 +205,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					// 勾选时：Label 自动换行显示完整包名
 					label := widget.NewLabel(fmt.Sprintf("%s (%s)", name, pkg))
 					label.Wrapping = fyne.TextWrapWord // 自动换行
-					
+
 					chk := widget.NewCheck("", func(checked bool) {
 						// 复选框状态变化时，无需同步（getProxyApps 会读取当前状态）
 					})
-					
+
 					// 初始化复选框状态
 					isChecked := false
 					for _, proxyPkg := range cfg.ProxyApps {
@@ -219,12 +219,12 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 							break
 						}
 					}
-					
+
 					// 根据勾选状态调整 Label 的换行行为
 					if !isChecked {
 						label.Wrapping = fyne.TextWrapOff // 未勾选时不换行
 					}
-					
+
 					// 使用 Border 布局组合 Check 和 Label
 					itemBox := container.NewBorder(nil, nil, chk, nil, label)
 					appCheckMap[pkg] = chk
@@ -238,9 +238,26 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 
 	// 构建主设置 tab：仅 Android 显示代理 APP 区域
 	if runtime.GOOS == "android" {
+		// 「应用代理设置」按钮：打开原生四栏界面（总览/可能代理/不可能代理/系统应用），
+		// 通过 JNI 启动 AppClassificationActivity。该界面提供比本对话框复选框列表
+		// 更完整的分类管理（分流、批量操作、搜索、持久化）。
+		appClassBtn := widget.NewButton("应用代理设置（四栏分类界面）", func() {
+			go func() {
+				if err := service.OpenAppClassification(); err != nil {
+					log.Printf("[Settings] OpenAppClassification failed: %v", err)
+					fyne.Do(func() {
+						dialog.ShowError(fmt.Errorf("打开应用代理设置失败: %v", err), w)
+					})
+				}
+			}()
+		})
+
 		header := container.NewVBox(
 			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			mainForm,
+			widget.NewSeparator(),
+			appClassBtn,
+			widget.NewLabel("提示：四栏界面提供完整的按应用分类管理（分流/批量/搜索），勾选状态自动持久化。"),
 			widget.NewSeparator(),
 			widget.NewLabelWithStyle("代理 APP 包名（勾选要进入代理的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		)
@@ -274,7 +291,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			if !ok {
 				continue
 			}
-	
+
 			// 屏蔽 tag=all 的入站设置（全流量代理入站），不在 UI 中显示
 			if t, ok := inboundMap["tag"].(string); ok && t == "all" {
 				continue
@@ -1011,8 +1028,19 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		// 解析代理 APP 包名列表
 		cfg.ProxyApps = getProxyApps()
 
-		// Android：保存后立即同步代理 APP 列表到 Java 侧
+		// Android：保存后立即同步代理 APP 列表到 Java 侧。
+		// 若 Java 侧存在四栏界面持久化的白名单（AppClassificationStore），
+		// 优先使用持久化白名单（它是用户分类勾选的最终结果），
+		// 避免本对话框的临时勾选覆盖持久化状态。
 		if runtime.GOOS == "android" {
+			persistedJson, perr := service.GetProxyAppsJson()
+			if perr == nil && persistedJson != "" && persistedJson != "[]" {
+				var persisted []string
+				if jsonErr := json.Unmarshal([]byte(persistedJson), &persisted); jsonErr == nil && len(persisted) > 0 {
+					cfg.ProxyApps = persisted
+					log.Printf("[Settings] Using persisted whitelist from AppClassificationStore (%d apps)", len(persisted))
+				}
+			}
 			if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
 				log.Printf("[Settings] SetProxyApps warning: %v", err)
 			}

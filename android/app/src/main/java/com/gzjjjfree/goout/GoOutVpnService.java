@@ -10,6 +10,7 @@ import android.util.Log;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Android VpnService 宿主：负责调起系统 VPN、建立 TUN 接口，
@@ -26,6 +27,8 @@ public class GoOutVpnService extends VpnService {
     // 需要进入代理（VPN）的 APP 包名列表（例如 "com.tencent.mm"）。
     // 通过 setProxyApps 设置，在 startVpn 中循环调用 addAllowedApplication。
     // 列表为空时表示代理全部应用（不限制）。
+    // 注意：白名单变更不会自动重建 TUN（Android VpnService 的 allowedApplications
+    // 在 establish() 时固定），需用户停止并重启 VPN 后生效（见设计文档 §5.2）。
     private static List<String> proxyApps = new ArrayList<>();
 
     static {
@@ -71,6 +74,52 @@ public class GoOutVpnService extends VpnService {
         }
         proxyApps = normalized;
         Log.i(TAG, "setProxyApps: " + proxyApps);
+    }
+
+    /**
+     * 获取持久化的代理白名单（JSON 数组字符串，如 ["com.tencent.mm", ...]）。
+     * 白名单语义：AppClassificationStore 中三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）
+     * 里所有 checked=true 的应用包名并集。供 Go 侧在 VPN 启动前读取并调用 setProxyApps。
+     */
+    public static String getProxyAppsJson(Context context) {
+        if (context == null) {
+            return "[]";
+        }
+        try {
+            java.util.Set<String> whitelist = AppClassificationStore.getInstance(context).computeWhitelist();
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (String pkg : whitelist) {
+                if (!first) {
+                    sb.append(",");
+                }
+                first = false;
+                sb.append("\"").append(escapeJson(pkg)).append("\"");
+            }
+            sb.append("]");
+            return sb.toString();
+        } catch (Throwable t) {
+            Log.e(TAG, "getProxyAppsJson error", t);
+            return "[]";
+        }
+    }
+
+    /**
+     * 打开「按应用包名配置代理」的四栏设置界面。
+     * 由 Go/Fyne 侧通过 JNI 调用（见 service/vpn_android.go 的 androidOpenAppClassification）。
+     */
+    public static void openAppClassification(Context context) {
+        if (context == null) {
+            Log.e(TAG, "openAppClassification: context is null");
+            return;
+        }
+        try {
+            Intent intent = new Intent(context, AppClassificationActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        } catch (Throwable t) {
+            Log.e(TAG, "openAppClassification error", t);
+        }
     }
 
     /**

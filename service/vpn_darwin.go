@@ -81,6 +81,16 @@ func GetInstalledApps() ([]InstalledApp, error) {
 	return []InstalledApp{}, nil
 }
 
+// GetProxyAppsJson 在 macOS 上返回空 JSON 数组（按 APP 代理仅 Android 支持）。
+func GetProxyAppsJson() (string, error) {
+	return "[]", nil
+}
+
+// OpenAppClassification 在 macOS 上为 no-op（按 APP 代理设置界面仅 Android 支持）。
+func OpenAppClassification() error {
+	return nil
+}
+
 // parseProxyState 解析 networksetup -getwebproxy 等命令输出中的
 // "Enabled: Yes/No"、"Server: ..."、"Port: ..." 行。
 func parseProxyState(out string) (enabled bool, host, port string) {

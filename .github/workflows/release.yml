@@ -169,12 +169,17 @@ jobs:
 
           APK_SRC="$ROOT_DIR/goout.apk"
           unzip -p "$ROOT_DIR/GoOut.apks" universal.apk > "$APK_SRC"
-          mv "$ROOT_DIR/GoOut.aab" "$ROOT_DIR/GoOut_Native.aab"
+          # [变更] 移除 AAB 保留逻辑：不再将 GoOut.aab 重命名保留，直接删除中间产物
+          rm -f "$ROOT_DIR/GoOut.aab"
 
-          # 4. 编译 GoOutVpnService.java 和 GoOutActivity.java 并与 classes.dex 合并
+          # 4. 编译 GoOutVpnService.java、GoOutActivity.java 及应用分类相关类并与 classes.dex 合并
           JAVA_DIR="$ROOT_DIR/android/app/src/main/java/com/gzjjjfree/goout"
           JAVA_SRC="$JAVA_DIR/GoOutVpnService.java"
           ACTIVITY_SRC="$JAVA_DIR/GoOutActivity.java"
+          APP_CLASS_SRC="$JAVA_DIR/AppClassificationActivity.java"
+          APP_STORE_SRC="$JAVA_DIR/AppClassificationStore.java"
+          APP_SCANNER_SRC="$JAVA_DIR/AppScanner.java"
+          APP_VM_SRC="$JAVA_DIR/AppClassificationViewModel.java"
           COMPILED_DIR="$WORK_DIR/compiled"
           CLASSES_DEX="$WORK_DIR/classes.dex"
           PKGBASE="$WORK_DIR/pkgbase"
@@ -189,26 +194,44 @@ jobs:
             "$FYNE_SRC_DIR/GoNativeActivity.java" \
             "$FYNE_SRC_DIR/FyneNotificationReceiver.java"
 
-          javac -cp "$ANDROID_PLATFORM:$FYNE_CLASSES" -d "$COMPILED_DIR" "$JAVA_SRC" "$ACTIVITY_SRC"
-          ls -l "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService.class" "$COMPILED_DIR/com/gzjjjfree/goout/GoOutActivity.class"
+          # 编译全部 Java 源文件（含应用分类四栏 UI、持久化存储、扫描器、ViewModel）
+          javac -cp "$ANDROID_PLATFORM:$FYNE_CLASSES" -d "$COMPILED_DIR" \
+            "$JAVA_SRC" "$ACTIVITY_SRC" \
+            "$APP_CLASS_SRC" "$APP_STORE_SRC" "$APP_SCANNER_SRC" "$APP_VM_SRC"
+          ls -l "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService.class" \
+                "$COMPILED_DIR/com/gzjjjfree/goout/GoOutActivity.class" \
+                "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationActivity.class" \
+                "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationStore.class" \
+                "$COMPILED_DIR/com/gzjjjfree/goout/AppScanner.class" \
+                "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationViewModel.class"
 
           unzip -p "$APK_SRC" classes.dex > "$CLASSES_DEX"
           rm -rf "$PKGBASE" "$OUTDEX"
           mkdir -p "$PKGBASE/com/gzjjjfree/goout" "$OUTDEX"
           cp "$COMPILED_DIR/com/gzjjjfree/goout/GoOutVpnService"*".class" "$PKGBASE/com/gzjjjfree/goout/"
           cp "$COMPILED_DIR/com/gzjjjfree/goout/GoOutActivity"*".class" "$PKGBASE/com/gzjjjfree/goout/"
+          cp "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationActivity"*".class" "$PKGBASE/com/gzjjjfree/goout/"
+          cp "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationStore"*".class" "$PKGBASE/com/gzjjjfree/goout/"
+          cp "$COMPILED_DIR/com/gzjjjfree/goout/AppScanner"*".class" "$PKGBASE/com/gzjjjfree/goout/"
+          cp "$COMPILED_DIR/com/gzjjjfree/goout/AppClassificationViewModel"*".class" "$PKGBASE/com/gzjjjfree/goout/"
 
           (
             cd "$PKGBASE"
             "$D8" --output "$OUTDEX" --lib "$ANDROID_PLATFORM" \
                   "$CLASSES_DEX" \
                   com/gzjjjfree/goout/GoOutVpnService*.class \
-                  com/gzjjjfree/goout/GoOutActivity*.class
+                  com/gzjjjfree/goout/GoOutActivity*.class \
+                  com/gzjjjfree/goout/AppClassificationActivity*.class \
+                  com/gzjjjfree/goout/AppClassificationStore*.class \
+                  com/gzjjjfree/goout/AppScanner*.class \
+                  com/gzjjjfree/goout/AppClassificationViewModel*.class
           )
 
           cp "$OUTDEX/classes.dex" "$MERGED_DEX"
           strings "$MERGED_DEX" | grep -q "GoOutVpnService"
           strings "$MERGED_DEX" | grep -q "GoOutActivity"
+          strings "$MERGED_DEX" | grep -q "AppClassificationActivity"
+          strings "$MERGED_DEX" | grep -q "AppClassificationStore"
 
           # 5. 解码 APK、注入 VpnService 清单声明并替换 classes.dex
           DECODED_DIR="$WORK_DIR/decoded"
@@ -221,7 +244,7 @@ jobs:
           java -jar "$APKTOOL_JAR" d -f "$APK_SRC" -o "$DECODED_DIR"
           ls "$DECODED_DIR/AndroidManifest.xml"
 
-          MANIFEST_PATH="$DECODED_DIR/AndroidManifest.xml" SERVICE_NAME=".GoOutVpnService" ACTIVITY_NAME="com.gzjjjfree.goout.GoOutActivity" python3 - <<'PY'
+          MANIFEST_PATH="$DECODED_DIR/AndroidManifest.xml" SERVICE_NAME=".GoOutVpnService" ACTIVITY_NAME="com.gzjjjfree.goout.GoOutActivity" APP_ACTIVITY_NAME=".AppClassificationActivity" python3 - <<'PY'
           import os
           import sys
           import xml.etree.ElementTree as ET
@@ -229,6 +252,7 @@ jobs:
           manifest_path = os.environ["MANIFEST_PATH"]
           service_name = os.environ["SERVICE_NAME"]
           activity_name = os.environ["ACTIVITY_NAME"]
+          app_activity_name = os.environ.get("APP_ACTIVITY_NAME", ".AppClassificationActivity")
 
           if not os.path.isfile(manifest_path):
             print(f"错误：找不到清单文件 {manifest_path}", file=sys.stderr)
@@ -291,6 +315,28 @@ jobs:
           else:
             print("manifest 已有 QUERY_ALL_PACKAGES 权限，跳过")
 
+          # 4. 注入应用分类设置 Activity（按应用包名配置代理的四栏界面）
+          app_short = app_activity_name.lstrip(".")
+          has_app_activity = any(
+            a.attrib.get(attr_name, "") == app_activity_name
+            or a.attrib.get(attr_name, "").endswith("." + app_short)
+            for a in app_elem.findall("activity")
+          )
+          if not has_app_activity:
+            act_elem = ET.SubElement(
+              app_elem,
+              "activity",
+              {
+                f"{{{ANDROID_NS}}}name": app_activity_name,
+                f"{{{ANDROID_NS}}}exported": "false",
+                f"{{{ANDROID_NS}}}label": "应用代理设置",
+                f"{{{ANDROID_NS}}}windowSoftInputMode": "adjustResize",
+              },
+            )
+            print("manifest 已注入 AppClassificationActivity")
+          else:
+            print("manifest 已有 AppClassificationActivity，跳过")
+
           if hasattr(ET, "indent"):
             ET.indent(tree, space="    ")
 
@@ -331,7 +377,7 @@ jobs:
           name: android-apk
           path: |
             GoOut_Native.apk
-            GoOut_Native.aab
+            # [变更] 移除 GoOut_Native.aab，不再上传 AAB 文件
 
   build-macos:
     if: ${{ github.event_name == 'push' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'macos' }}
@@ -454,7 +500,7 @@ jobs:
         run: |
           mkdir -p release_assets
           cp android-apk/GoOut_Native.apk release_assets/GoOut.apk 2>/dev/null || true
-          cp android-apk/GoOut_Native.aab release_assets/GoOut.aab 2>/dev/null || true
+          # [变更] 移除 AAB 文件复制，不再将 GoOut.aab 放入 release_assets
           cp macos-app/*.zip release_assets/ 2>/dev/null || true
           cp windows-exe/GoOut.exe release_assets/GoOut_Windows_x64.exe 2>/dev/null || true
 

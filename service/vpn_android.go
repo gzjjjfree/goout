@@ -324,14 +324,94 @@ static jboolean androidCheckPermission(uintptr_t envPtr, uintptr_t activityPtr) 
     (*env)->DeleteLocalRef(env, cls);
     return res;
 }
+
+// androidGetProxyAppsJson 调用 Java 静态方法 getProxyAppsJson(Context)，
+// 返回持久化的代理白名单 JSON 数组字符串（如 ["com.tencent.mm", ...]）。
+// 返回的 C 字符串由调用者负责 free。
+static char *androidGetProxyAppsJson(uintptr_t envPtr, uintptr_t activityPtr) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    jobject activity = (jobject)activityPtr;
+    if (!env || !activity) {
+        return NULL;
+    }
+    goout_cache_jvm_and_activity(env, activity);
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        return NULL;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "getProxyAppsJson",
+                                              "(Landroid/content/Context;)Ljava/lang/String;");
+    if (!mid) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    jstring jstr = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid, activity);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    if (!jstr) {
+        (*env)->DeleteLocalRef(env, cls);
+        return NULL;
+    }
+    const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+    char *result = NULL;
+    if (utf) {
+        size_t len = strlen(utf) + 1;
+        result = (char *)malloc(len);
+        if (result) {
+            strcpy(result, utf);
+        }
+        (*env)->ReleaseStringUTFChars(env, jstr, utf);
+    }
+    (*env)->DeleteLocalRef(env, jstr);
+    (*env)->DeleteLocalRef(env, cls);
+    return result;
+}
+
+// androidOpenAppClassification 调用 Java 静态方法 openAppClassification(Context)，
+// 打开「按应用包名配置代理」的四栏设置界面。
+static void androidOpenAppClassification(uintptr_t envPtr, uintptr_t activityPtr) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    jobject activity = (jobject)activityPtr;
+    if (!env || !activity) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidOpenAppClassification: invalid env=%p or activity=%p", envPtr, activityPtr);
+        return;
+    }
+    goout_cache_jvm_and_activity(env, activity);
+    jclass cls = goout_findVpnServiceClass(env, activity);
+    if (!cls) {
+        return;
+    }
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "openAppClassification",
+                                              "(Landroid/content/Context;)V");
+    if (!mid) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        return;
+    }
+    (*env)->CallStaticVoidMethod(env, cls, mid, activity);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+}
 */
 import "C"
 
 var (
-	androidMu   sync.Mutex
-	androidFD   int = -1
-	activeVPN   *VPNServiceManager
-	fdReadyCh   chan int
+	androidMu sync.Mutex
+	androidFD int = -1
+	activeVPN *VPNServiceManager
+	fdReadyCh chan int
 )
 
 func resetFDReadyChannel() {
@@ -412,6 +492,57 @@ func SetProxyApps(packageNames []string) error {
 	})
 	if err != nil {
 		emitLog("[Android-VPN] SetProxyApps failed: %v", err)
+	}
+	return err
+}
+
+// GetProxyAppsJson 通过 JNI 读取 Java 侧持久化的代理白名单（JSON 数组字符串）。
+// 白名单语义：AppClassificationStore 中三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）
+// 里所有 checked=true 的应用包名并集。返回 "[]" 表示无白名单（代理全部应用）。
+func GetProxyAppsJson() (string, error) {
+	var result string
+	err := driver.RunNative(func(ctx any) error {
+		ac, ok := ctx.(*driver.AndroidContext)
+		if !ok {
+			return fmt.Errorf("not a driver.AndroidContext (got %T)", ctx)
+		}
+		if ac.Env == 0 || ac.Ctx == 0 {
+			return fmt.Errorf("driver.AndroidContext has zero Env or Ctx")
+		}
+		cResult := C.androidGetProxyAppsJson(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx))
+		if cResult == nil {
+			result = "[]"
+			return nil
+		}
+		defer C.free(unsafe.Pointer(cResult))
+		result = C.GoString(cResult)
+		if result == "" {
+			result = "[]"
+		}
+		return nil
+	})
+	if err != nil {
+		emitLog("[Android-VPN] GetProxyAppsJson failed: %v", err)
+		return "[]", err
+	}
+	return result, nil
+}
+
+// OpenAppClassification 通过 JNI 打开「按应用包名配置代理」的四栏设置界面。
+func OpenAppClassification() error {
+	err := driver.RunNative(func(ctx any) error {
+		ac, ok := ctx.(*driver.AndroidContext)
+		if !ok {
+			return fmt.Errorf("not a driver.AndroidContext (got %T)", ctx)
+		}
+		if ac.Env == 0 || ac.Ctx == 0 {
+			return fmt.Errorf("driver.AndroidContext has zero Env or Ctx")
+		}
+		C.androidOpenAppClassification(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx))
+		return nil
+	})
+	if err != nil {
+		emitLog("[Android-VPN] OpenAppClassification failed: %v", err)
 	}
 	return err
 }

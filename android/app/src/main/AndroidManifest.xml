@@ -3,10 +3,12 @@
     package="com.gzjjjfree.goout">
 
     <uses-permission android:name="android.permission.BIND_VPN_SERVICE" />
+    <!-- Android 11+ 包可见性：枚举全部已安装应用（含系统应用）用于按应用配置代理。
+         若用户撤销此权限，应用列表退化为可见子集（见 AppScanner）。 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <uses-permission android:name="android.permission.INTERNET" />
-    
+
     <application
         android:extractNativeLibs="true"
         android:label="GoOut">
@@ -18,5 +20,13 @@
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+
+        <!-- 按应用包名配置代理的四栏设置界面。
+             exported=false：仅本应用内部通过 JNI/Intent 启动，不暴露给其他应用。 -->
+        <activity
+            android:name=".AppClassificationActivity"
+            android:exported="false"
+            android:label="应用代理设置"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

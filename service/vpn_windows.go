@@ -75,7 +75,7 @@ func runHiddenCommandRun(name string, args ...string) error {
 }
 
 // escapePowerShellSingleQuote 转义 PowerShell 单引号字符串中的单引号。
-// 在 PowerShell 中，单引号字符串内的单引号通过 doubled ('') 表示。
+// 在 PowerShell 中，单引号字符串内的单引号通过 doubled (”) 表示。
 // 此函数用于安全地将用户可控值嵌入 PowerShell -Command 参数字符串。
 func escapePowerShellSingleQuote(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
@@ -101,6 +101,16 @@ type InstalledApp struct {
 // GetInstalledApps 在 Windows 上返回空列表。
 func GetInstalledApps() ([]InstalledApp, error) {
 	return []InstalledApp{}, nil
+}
+
+// GetProxyAppsJson 在 Windows 上返回空 JSON 数组（按 APP 代理仅 Android 支持）。
+func GetProxyAppsJson() (string, error) {
+	return "[]", nil
+}
+
+// OpenAppClassification 在 Windows 上为 no-op（按 APP 代理设置界面仅 Android 支持）。
+func OpenAppClassification() error {
+	return nil
 }
 
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
