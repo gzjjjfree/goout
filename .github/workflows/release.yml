@@ -40,6 +40,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.4"
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -51,8 +53,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/go/bin
-          key: ${{ runner.os }}-fyne-cli-v2
+          key: ${{ runner.os }}-fyne-cli-v2.8.2-${{ hashFiles('**/go.sum') }}
           restore-keys: |
+            ${{ runner.os }}-fyne-cli-v2.8.2-
             ${{ runner.os }}-fyne-cli-
 
       - name: Cache Apktool and Bundletool JARs
@@ -65,7 +68,7 @@ jobs:
         run: |
           export PATH="$HOME/go/bin:$(go env GOPATH)/bin:$PATH"
           if ! command -v fyne >/dev/null 2>&1; then
-            go install fyne.io/fyne/v2/cmd/fyne@latest
+            go install fyne.io/fyne/v2/cmd/fyne@v2.8.2
           fi
 
       - name: Build Android (Native Mode & Inject VpnService)
@@ -392,20 +395,23 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.4"
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Cache Fyne CLI Binary
         uses: actions/cache@v4
         with:
           path: ~/go/bin
-          key: ${{ runner.os }}-fyne-cli-v2
+          key: ${{ runner.os }}-fyne-cli-v2.8.2-${{ hashFiles('**/go.sum') }}
           restore-keys: |
+            ${{ runner.os }}-fyne-cli-v2.8.2-
             ${{ runner.os }}-fyne-cli-
 
       - name: Install Fyne CLI
         run: |
           export PATH="$HOME/go/bin:$(go env GOPATH)/bin:$PATH"
           if ! command -v fyne >/dev/null 2>&1; then
-            go install fyne.io/fyne/v2/cmd/fyne@latest
+            go install fyne.io/fyne/v2/cmd/fyne@v2.8.2
           fi
 
       - name: Build macOS (ARM64)
@@ -445,13 +451,16 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.4"
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Cache Fyne CLI Binary
         uses: actions/cache@v4
         with:
           path: ~/go/bin
-          key: ${{ runner.os }}-fyne-cli-v2
+          key: ${{ runner.os }}-fyne-cli-v2.8.2-${{ hashFiles('**/go.sum') }}
           restore-keys: |
+            ${{ runner.os }}-fyne-cli-v2.8.2-
             ${{ runner.os }}-fyne-cli-
 
       - name: Install Fyne CLI
@@ -459,7 +468,7 @@ jobs:
         run: |
           export PATH="$HOME/go/bin:$(go env GOPATH)/bin:$PATH"
           if ! command -v fyne >/dev/null 2>&1; then
-            go install fyne.io/fyne/v2/cmd/fyne@latest
+            go install fyne.io/fyne/v2/cmd/fyne@v2.8.2
           fi
 
       - name: Build Windows (Package Mode)
