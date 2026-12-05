@@ -390,7 +390,9 @@ func SetupDashboard(w fyne.Window) {
 				_ = data.SaveConfig("config_save.json", cfg)
 
 				// Android：启动 VPN 前设置代理 APP 包名列表（白名单模式）
-				if runtime.GOOS == "android" && len(cfg.ProxyApps) > 0 {
+				// 注意：必须始终调用 SetProxyApps（包括空列表），以清空 Java 侧可能残留的旧白名单。
+				// 如果只在 len > 0 时调用，用户取消勾选后 Java 侧仍保留旧值，导致白名单"卡住"。
+				if runtime.GOOS == "android" {
 					if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
 						log.Printf("[Dashboard] SetProxyApps warning: %v", err)
 					}

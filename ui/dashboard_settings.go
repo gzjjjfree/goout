@@ -132,11 +132,14 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	var proxyScroll *container.Scroll
 	var showSystemAppsCheck *widget.Check
 	var allApps []service.InstalledApp
+	var appItemMap map[string]fyne.CanvasObject // package -> itemBox (Check + Label)
 	if runtime.GOOS == "android" {
 		// Android：加载已安装应用列表
 		proxyScroll = container.NewVScroll(container.NewVBox(
 			widget.NewLabel("正在加载已安装应用列表..."),
 		))
+		// 设置滚动容器仅垂直滚动：未勾选时包名过长超出屏幕，忽略超出部分
+		proxyScroll.Direction = fyne.ScrollVerticalOnly
 
 		// 重建应用复选框列表（根据"显示系统应用"开关过滤）
 		rebuildAppList := func() {
@@ -154,11 +157,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				if app.System && !showSystem {
 					continue
 				}
-				chk, ok := appCheckMap[app.Package]
+				itemBox, ok := appItemMap[app.Package]
 				if !ok {
 					continue
 				}
-				checkBoxes = append(checkBoxes, chk)
+				checkBoxes = append(checkBoxes, itemBox)
 			}
 
 			proxyScroll.Content = container.NewVBox(checkBoxes...)
@@ -181,6 +184,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 
 				// 构建复选框列表
 				appCheckMap = make(map[string]*widget.Check)
+				appItemMap = make(map[string]fyne.CanvasObject)
 
 				// 显示系统应用开关（默认关闭，仅显示用户安装的应用）
 				showSystemAppsCheck = widget.NewCheck("显示系统应用", func(checked bool) {
@@ -196,17 +200,35 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					if name == "" {
 						name = pkg
 					}
-					chk := widget.NewCheck(fmt.Sprintf("%s (%s)", name, pkg), func(checked bool) {
+					// 使用 VBox 布局：Check 组件 + Label（支持自动换行）
+					// 未勾选时：Label 不换行，超出屏幕部分被裁剪（通过 ScrollVerticalOnly 禁止水平滚动）
+					// 勾选时：Label 自动换行显示完整包名
+					label := widget.NewLabel(fmt.Sprintf("%s (%s)", name, pkg))
+					label.Wrapping = fyne.TextWrapWord // 自动换行
+					
+					chk := widget.NewCheck("", func(checked bool) {
 						// 复选框状态变化时，无需同步（getProxyApps 会读取当前状态）
 					})
+					
 					// 初始化复选框状态
+					isChecked := false
 					for _, proxyPkg := range cfg.ProxyApps {
 						if strings.TrimSpace(proxyPkg) == pkg {
 							chk.SetChecked(true)
+							isChecked = true
 							break
 						}
 					}
+					
+					// 根据勾选状态调整 Label 的换行行为
+					if !isChecked {
+						label.Wrapping = fyne.TextWrapOff // 未勾选时不换行
+					}
+					
+					// 使用 Border 布局组合 Check 和 Label
+					itemBox := container.NewBorder(nil, nil, chk, nil, label)
 					appCheckMap[pkg] = chk
+					appItemMap[pkg] = itemBox
 				}
 
 				rebuildAppList()
