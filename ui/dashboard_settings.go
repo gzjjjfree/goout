@@ -25,24 +25,36 @@ import (
 )
 
 func showConfigCheckResultDialog(w fyne.Window, statusTitle string, configContent string) {
-	configTextEntry := widget.NewMultiLineEntry()
-	configTextEntry.SetText(configContent)
-	configTextEntry.Wrapping = fyne.TextWrapWord
+	// 使用只读 Label 展示 Config 全文，避免 Disable() 后文字颜色变灰看不清
+	configLabel := widget.NewLabel(configContent)
+	configLabel.Wrapping = fyne.TextWrapWord
 
-	scroll := container.NewVScroll(configTextEntry)
+	// 滚动容器：让 Config 全文可以上下滚动查看
+	scroll := container.NewVScroll(configLabel)
 	scroll.SetMinSize(fyne.NewSize(500, 350))
 
 	statusLabel := widget.NewLabelWithStyle(statusTitle, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	statusLabel.Wrapping = fyne.TextWrapWord
 
-	infoBox := container.NewVBox(
-		statusLabel,
-		widget.NewLabel("Config 全文如下："),
+	// 使用 Border 布局：状态标签和提示固定在顶部，滚动区域占据剩余全部空间
+	infoBox := container.NewBorder(
+		container.NewVBox(statusLabel, widget.NewLabel("Config 全文如下：")),
+		nil, nil, nil,
 		scroll,
 	)
 
 	dInfo := dialog.NewCustom("配置保存与 V2Ray 检查结果", "确定", infoBox, w)
-	dInfo.Resize(fyne.NewSize(600, 500))
+	// 全屏显示：使用父窗口尺寸作为对话框尺寸
+	parentSize := w.Canvas().Size()
+	dialogWidth := parentSize.Width
+	dialogHeight := parentSize.Height
+	if dialogWidth <= 0 {
+		dialogWidth = 600
+	}
+	if dialogHeight <= 0 {
+		dialogHeight = 500
+	}
+	dInfo.Resize(fyne.NewSize(dialogWidth, dialogHeight))
 	dInfo.Show()
 }
 
@@ -58,10 +70,17 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	defaultBytes := data.GetDefaultConfigBytes()
 	_ = json.Unmarshal(defaultBytes, &rawCfg)
 
-	if err == nil {
-		if mergedBytes, mergeErr := data.MergeConfigTemplate(defaultBytes, fileBytes); mergeErr == nil {
-			_ = json.Unmarshal(mergedBytes, &rawCfg)
-		}
+	// 记录配置加载/合并过程中的错误，稍后在 UI 中提示用户（避免静默失败）。
+	var configLoadWarning error
+	if err != nil {
+		log.Printf("[Settings] 读取配置文件失败 path=%s err=%v", configPath, err)
+		configLoadWarning = fmt.Errorf("读取配置文件失败: %w", err)
+	} else if mergedBytes, mergeErr := data.MergeConfigTemplate(defaultBytes, fileBytes); mergeErr != nil {
+		log.Printf("[Settings] 合并配置模板失败 err=%v", mergeErr)
+		configLoadWarning = fmt.Errorf("合并配置模板失败: %w", mergeErr)
+	} else if unmarshalErr := json.Unmarshal(mergedBytes, &rawCfg); unmarshalErr != nil {
+		log.Printf("[Settings] 解析合并后的配置失败 err=%v", unmarshalErr)
+		configLoadWarning = fmt.Errorf("解析合并后的配置失败: %w", unmarshalErr)
 	}
 
 	tunIPEntry := widget.NewEntry()
@@ -471,6 +490,23 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			userAgentEntry := widget.NewEntry()
 			userAgentEntry.SetText(userAgent)
 
+			var muxEnabled bool
+			if mux, ok := outMap["mux"].(map[string]interface{}); ok {
+				if e, ok := mux["enabled"].(bool); ok {
+					muxEnabled = e
+				}
+			}
+			muxCheck := widget.NewCheck("启用 Mux", func(checked bool) {})
+			muxCheck.SetChecked(muxEnabled)
+			muxCheck.OnChanged = func(checked bool) {
+				mux, _ := outMap["mux"].(map[string]interface{})
+				if mux == nil {
+					mux = make(map[string]interface{})
+					outMap["mux"] = mux
+				}
+				mux["enabled"] = checked
+			}
+
 			idx := i
 			delBtn := widget.NewButton("删除此出站", func() {
 				list := getOutboundsList()
@@ -494,6 +530,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					&widget.FormItem{Text: "Path", Widget: pathEntry},
 					&widget.FormItem{Text: "Host", Widget: hostEntry},
 					&widget.FormItem{Text: "User-Agent", Widget: userAgentEntry},
+					&widget.FormItem{Text: "Mux", Widget: muxCheck},
 				),
 				delBtn,
 				widget.NewSeparator(),
@@ -1026,21 +1063,36 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			return
 		}
 
+		// 捕获当前 UI 引用，goroutine 回调中做 nil 检查，
+		// 避免对话框已关闭/销毁后访问已释放的控件导致 panic。
+		btn := saveBtn
+		dlg := d
+		win := w
 		go func(cfgBytes []byte, hashStr string) {
+			restoreUI := func() {
+				fyne.Do(func() {
+					if btn != nil {
+						btn.Enable()
+						btn.SetText("保存所有配置")
+					}
+					if dlg != nil {
+						dlg.Hide()
+					}
+				})
+			}
+
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("[Settings] CheckConfig goroutine panic recovered: %v\n%s", r, debug.Stack())
+					restoreUI()
 					fyne.Do(func() {
-						saveBtn.Enable()
-						saveBtn.SetText("保存所有配置")
-						if d != nil {
-							d.Hide()
+						if win != nil {
+							showConfigCheckResultDialog(
+								win,
+								fmt.Sprintf("配置已写入文件，但 V2Ray 核心检查发生异常: %v", r),
+								string(cfgBytes),
+							)
 						}
-						showConfigCheckResultDialog(
-							w,
-							fmt.Sprintf("配置已写入文件，但 V2Ray 核心检查发生异常: %v", r),
-							string(cfgBytes),
-						)
 					})
 				}
 			}()
@@ -1048,17 +1100,15 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			mgr := core.GetManager(nil)
 			if checkErr := mgr.CheckConfig(cfgBytes); checkErr != nil {
 				log.Printf("[Settings] V2Ray CheckConfig failed: %v", checkErr)
+				restoreUI()
 				fyne.Do(func() {
-					saveBtn.Enable()
-					saveBtn.SetText("保存所有配置")
-					if d != nil {
-						d.Hide()
+					if win != nil {
+						showConfigCheckResultDialog(
+							win,
+							fmt.Sprintf("配置已写入文件，但 V2Ray 核心检查未通过: %v", checkErr),
+							string(cfgBytes),
+						)
 					}
-					showConfigCheckResultDialog(
-						w,
-						fmt.Sprintf("配置已写入文件，但 V2Ray 核心检查未通过: %v", checkErr),
-						string(cfgBytes),
-					)
 				})
 				return
 			}
@@ -1067,18 +1117,17 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			lastCheckedConfigHash = hashStr
 			hashMu.Unlock()
 
+			restoreUI()
 			fyne.Do(func() {
-				saveBtn.Enable()
-				saveBtn.SetText("保存所有配置")
-				if d != nil {
-					d.Hide()
+				if win == nil {
+					return
 				}
 				successMsg := "配置保存成功，V2Ray 核心检查通过！"
 				if runtime.GOOS == "android" {
 					successMsg = "配置保存成功，监听端口已修改，请重启应用后生效！"
 				}
 				showConfigCheckResultDialog(
-					w,
+					win,
 					successMsg,
 					string(cfgBytes),
 				)
@@ -1130,12 +1179,21 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	dialogContent := container.NewBorder(nil, bottomContainer, nil, nil, tabs)
 
 	d = dialog.NewCustom("系统与代理设置", "关闭", dialogContent, w)
-	// 全屏高度：使用父窗口高度作为对话框高度
+	// 全屏显示：使用父窗口尺寸作为对话框尺寸
 	parentSize := w.Canvas().Size()
+	dialogWidth := parentSize.Width
 	dialogHeight := parentSize.Height
+	if dialogWidth <= 0 {
+		dialogWidth = 550
+	}
 	if dialogHeight <= 0 {
 		dialogHeight = 700
 	}
-	d.Resize(fyne.NewSize(550, dialogHeight))
+	d.Resize(fyne.NewSize(dialogWidth, dialogHeight))
 	d.Show()
+
+	// 配置加载/合并失败时提示用户（对话框已显示，避免阻塞）。
+	if configLoadWarning != nil {
+		dialog.ShowError(fmt.Errorf("加载配置时出现问题，已回退到默认配置：%v", configLoadWarning), w)
+	}
 }

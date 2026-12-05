@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
-	"strings"
 	"sync"
 
+	"github.com/gzjjjfree/goout/data"
 	"github.com/gzjjjfree/goout/util"
 )
 
@@ -19,19 +20,36 @@ var ErrVPNStarting = errors.New("vpn starting, please retry after authorization"
 
 // CheckHttpInbound checks if an HTTP inbound is configured in any of the standard config files,
 // returning whether it's HTTP, along with the proxy host and port.
+//
+// 配置文件解析顺序：
+//  1. 当前工作目录下的 goout.json / config_save.json（兼容测试与开发场景）；
+//  2. data.ResolvePath 解析出的可执行文件目录下的同名文件（生产场景，
+//     避免依赖进程 CWD，与配置系统保持一致）。
 func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	host := "127.0.0.1"
 	port := "10909"
-	if parts := strings.Split(socksAddr, ":"); len(parts) == 2 {
-		host = parts[0]
-		port = parts[1]
+	// 使用 net.SplitHostPort 解析，支持 IPv6 地址（如 "[::1]:10909"）。
+	if h, p, err := net.SplitHostPort(socksAddr); err == nil && h != "" && p != "" {
+		host = h
+		port = p
 	}
 
 	isHttp := false
 	proxyHost := host
 	proxyPort := port
 
-	configPaths := []string{"goout.json"}
+	// 去重：CWD 与可执行目录相同时只读一次。
+	seen := make(map[string]bool)
+	var configPaths []string
+	for _, name := range []string{"goout.json", "config_save.json"} {
+		for _, p := range []string{name, data.ResolvePath(name)} {
+			if !seen[p] {
+				seen[p] = true
+				configPaths = append(configPaths, p)
+			}
+		}
+	}
+
 	for _, path := range configPaths {
 		if content, err := os.ReadFile(path); err == nil {
 			var raw map[string]interface{}
@@ -67,6 +85,26 @@ func SetGlobalServiceLogHook(fn func(string)) {
 	serviceLogHookMu.Unlock()
 }
 
+// darwinProxyBackup 记录单个网络服务上用户原有的代理配置，
+// 用于 StopVPN 时恢复，避免 GoOut 退出后用户手动配置的代理被永久清除。
+// 仅 darwin 平台使用（备份/恢复逻辑见 vpn_darwin.go）。
+type darwinProxyBackup struct {
+	service string
+	// 以下字段为备份时的原始状态；nil 表示备份失败（恢复时跳过该项）。
+	webEnabled       *bool
+	webHost          *string
+	webPort          *string
+	secureWebEnabled *bool
+	secureWebHost    *string
+	secureWebPort    *string
+	socksEnabled     *bool
+	socksHost        *string
+	socksPort        *string
+	ftpEnabled       *bool
+	ftpHost          *string
+	ftpPort          *string
+}
+
 // VPNServiceManager handles cross-platform VPN/TUN lifecycle and routing configuration.
 type VPNServiceManager struct {
 	mu         sync.Mutex
@@ -78,6 +116,11 @@ type VPNServiceManager struct {
 	socksHost  string
 	socksAddr  string
 	onLog      func(string)
+
+	// proxyBackups 保存 macOS 路径下启动前各网络服务的原始代理配置，
+	// StopVPN 时用于恢复用户手动配置的代理。仅 darwin 平台使用，
+	// 元素类型为 darwinProxyBackup（定义于 vpn_darwin.go）。
+	proxyBackups []darwinProxyBackup
 
 	// onStateChange 在 active/starting 状态变化时被调用，用于通知 UI 刷新按钮状态。
 	// 调用方应在回调内部通过 fyne.Do 包装 UI 更新，避免在后台 goroutine 中直接操作 UI。

@@ -1,10 +1,10 @@
 module github.com/gzjjjfree/goout
 
-go 1.27.3
+go 1.26.4
 
 require (
 	fyne.io/fyne/v2 v2.8.2
-	github.com/gzjjjfree/v5-result v1.0.4-0.20261205055955-0e9cd7fbab84
+	github.com/gzjjjfree/v5-result v1.0.4
 	github.com/xjasonlyu/tun2socks/v2 v2.5.2
 )
 

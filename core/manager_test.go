@@ -2,6 +2,7 @@
 package core
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/gzjjjfree/goout/data"
@@ -15,9 +16,8 @@ func TestV2rayManagerLifecycle(t *testing.T) {
 		t.Logf("[V2Ray Log] %s", msg)
 	})
 	defer func() {
-		mgr.mu.Lock()
-		mgr.onLog = nil
-		mgr.mu.Unlock()
+		// 通过 atomic.Value 清除回调，避免测试间相互干扰。
+		mgr.onLogVal.Store(func(string) {})
 	}()
 
 	if mgr.IsRunning() {
@@ -51,9 +51,8 @@ func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
 		t.Logf("[V2Ray Log] %s", msg)
 	})
 	defer func() {
-		mgr.mu.Lock()
-		mgr.onLog = nil
-		mgr.mu.Unlock()
+		// 通过 atomic.Value 清除回调，避免测试间相互干扰。
+		mgr.onLogVal.Store(func(string) {})
 	}()
 
 	// 测试 CheckConfig (合法默认配置)
@@ -107,4 +106,76 @@ func TestAccessMessageFiltering(t *testing.T) {
 	if len(received) != 1 {
 		t.Errorf("Expected nil message to be ignored, got %d messages (%v)", len(received), received)
 	}
+}
+
+// TestV2rayManager_ConcurrentStartStop 验证并发 Start/Stop 不会导致 panic 或状态损坏。
+// 使用非法配置（启动必然失败）避免真实启动 V2Ray 核心，聚焦于锁与状态机的并发安全。
+func TestV2rayManager_ConcurrentStartStop(t *testing.T) {
+	mgr := GetManager(func(msg string) {})
+	defer func() {
+		mgr.onLogVal.Store(func(string) {})
+	}()
+
+	invalidConfig := []byte(`{invalid json}`)
+
+	var wg sync.WaitGroup
+	const goroutines = 8
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 并发 Start：非法配置会失败，但不应 panic。
+			_ = mgr.Start(invalidConfig)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 并发 Stop：未运行时返回 nil，不应 panic。
+			_ = mgr.Stop()
+		}()
+	}
+	wg.Wait()
+
+	// 最终状态应当一致且可安全查询。
+	if mgr.IsRunning() {
+		// 所有 Start 都因非法配置失败，最终不应处于运行状态。
+		t.Errorf("expected manager not running after concurrent start/stop with invalid config")
+	}
+	// 再次 Stop 应当幂等。
+	if err := mgr.Stop(); err != nil {
+		t.Errorf("expected idempotent Stop to return nil, got %v", err)
+	}
+}
+
+// TestV2rayManager_ConcurrentCheckConfig 验证并发 CheckConfig 不会导致 panic 或数据竞争。
+func TestV2rayManager_ConcurrentCheckConfig(t *testing.T) {
+	mgr := GetManager(func(msg string) {})
+	defer func() {
+		mgr.onLogVal.Store(func(string) {})
+	}()
+
+	invalidConfig := []byte(`{invalid json}`)
+	validConfig := data.GetDefaultConfigBytes()
+
+	var wg sync.WaitGroup
+	const goroutines = 4
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 非法配置：期望报错但不 panic。
+			if err := mgr.CheckConfig(invalidConfig); err == nil {
+				t.Errorf("expected error for invalid config")
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 合法配置：期望通过（checkMu 串行化，避免并发启动核心实例）。
+			if err := mgr.CheckConfig(validConfig); err != nil {
+				t.Errorf("expected no error for valid config: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

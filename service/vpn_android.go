@@ -23,6 +23,7 @@ import (
 #include <android/log.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #define GOOUT_LOG_TAG "GoOutVpnService"
 
@@ -69,15 +70,34 @@ static jclass goout_findVpnServiceClass(JNIEnv *env, jobject activity) {
     return cls;
 }
 
-static JavaVM *g_jvm = NULL;
-static jobject g_activity = NULL;
+// g_jvm / g_activity 是 C 全局变量，可能被多个 Go goroutine 通过 JNI 并发访问。
+// 使用 C11 原子类型（_Atomic）保证指针读写的原子性，避免 nil 检查与赋值之间的
+// data race（TSan 可检测）。注意：原子性只保证指针本身不撕裂，不保证"检查后使用"
+// 的复合操作原子性——但这里的模式是"缓存一次、只写不读改写"，原子读写已足够。
+static _Atomic(JavaVM *) g_jvm = NULL;
+static _Atomic(jobject) g_activity = NULL;
 
 static void goout_cache_jvm_and_activity(JNIEnv *env, jobject activity) {
-    if (!g_jvm) {
-        (*env)->GetJavaVM(env, &g_jvm);
+    JavaVM *expected_jvm = NULL;
+    if (!atomic_load_explicit(&g_jvm, memory_order_acquire)) {
+        (*env)->GetJavaVM(env, &expected_jvm);
+        // CAS 避免并发重复 GetJavaVM 覆盖；失败说明其他线程已缓存。
+        JavaVM *jvm_expected_null = NULL;
+        if (!atomic_compare_exchange_strong_explicit(&g_jvm, &jvm_expected_null,
+                expected_jvm, memory_order_release, memory_order_acquire)) {
+            // 其他线程已缓存，丢弃本次结果。
+        }
     }
-    if (activity && !g_activity) {
-        g_activity = (*env)->NewGlobalRef(env, activity);
+    if (activity && !atomic_load_explicit(&g_activity, memory_order_acquire)) {
+        jobject globalRef = (*env)->NewGlobalRef(env, activity);
+        if (globalRef) {
+            jobject expected_null = NULL;
+            if (!atomic_compare_exchange_strong_explicit(&g_activity, &expected_null,
+                    globalRef, memory_order_release, memory_order_acquire)) {
+                // 其他线程已缓存，释放本次创建的 GlobalRef 防止泄漏。
+                (*env)->DeleteGlobalRef(env, globalRef);
+            }
+        }
     }
 }
 
@@ -534,6 +554,8 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	resetFDReadyChannel()
 	v.emitLog("[Android-VPN] StartFDReadyChannel done, waiting for TUN FD")
 
+	// 锁顺序约定：先 androidMu 后 v.mu。此处仅设置 activeVPN，
+	// 不需要嵌套 v.mu（v.mu 已在上面释放）。
 	androidMu.Lock()
 	activeVPN = v
 	androidMu.Unlock()
@@ -542,19 +564,21 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	// 所有失败路径都必须复位 starting / active，并清理全局状态，
 	// 保证下次点击能重新进入启动流程。
+	// 锁顺序约定：先 androidMu 后 v.mu（与 notifyServiceDestroyed / StopVPN 一致），
+	// 避免死锁。在 androidMu 持有期间嵌套获取 v.mu 完成状态重置。
 	fail := func(err error) error {
+		androidMu.Lock()
+		if activeVPN == v {
+			activeVPN = nil
+		}
+		androidMu.Unlock()
+
 		v.mu.Lock()
 		v.starting = false
 		v.active = false
 		v.tunDoneCh = nil
 		v.notifyStateChange()
 		v.mu.Unlock()
-
-		androidMu.Lock()
-		if activeVPN == v {
-			activeVPN = nil
-		}
-		androidMu.Unlock()
 
 		return err
 	}
@@ -688,14 +712,32 @@ func (v *VPNServiceManager) reportTunDone(err error) {
 // 仍指向旧会话的 manager，导致 tun2socks 在过期 fd 上
 // 继续运行。此函数检测并纠正该不同步：若 Go 侧仍在运行但 Java 侧已销毁，
 // 则清除 activeVPN、重置 fd 通道并停止 tun2socks。
+//
+// 锁顺序约定：始终先 androidMu 后 v.mu（与 StartVPN/StopVPN 保持一致），
+// 避免死锁。在 androidMu 持有期间完成对 activeVPN/androidFD/fdReadyCh 的
+// 原子读取与清除，然后在同一临界区内嵌套获取 v.mu 完成 manager 状态重置，
+// 消除两次加锁之间的 TOCTOU 窗口。
 func notifyServiceDestroyed() {
 	androidMu.Lock()
 	v := activeVPN
 	activeVPN = nil
 	androidFD = -1
 	ch := fdReadyCh
+
+	// 在持有 androidMu 的情况下立即处理 v 的状态，消除 TOCTOU 窗口。
+	// 注意：notifyStateChange 内部通过 fyne.Do 异步调度，不会死锁。
+	if v != nil {
+		v.mu.Lock()
+		v.active = false
+		v.starting = false
+		v.tunDoneCh = nil
+		v.generation++
+		v.notifyStateChange()
+		v.mu.Unlock()
+	}
 	androidMu.Unlock()
 
+	// 通知等待 FD 的 goroutine（fdReadyCh 已在上面捕获）。
 	if ch != nil {
 		select {
 		case ch <- -1:
@@ -712,53 +754,44 @@ func notifyServiceDestroyed() {
 
 	// 停止 tun2socks 引擎，释放过期 TUN fd。
 	jni.StopTun2Socks()
-
-	// 将 manager 标记为未运行，并 bump generation 使在途的 updateAndroidFD
-	// goroutine 判定为过期而跳过其状态写，避免被复活。
-	v.mu.Lock()
-	v.active = false
-	v.starting = false
-	v.tunDoneCh = nil
-	v.generation++
-	v.notifyStateChange()
-	v.mu.Unlock()
 }
 
 // StopVPN 停止 tun2socks，并让 Android 宿主回收 TUN 接口。
+//
+// 锁顺序约定：先 androidMu 后 v.mu（与 notifyServiceDestroyed / fail() 一致），
+// 避免死锁。在 androidMu 持有期间嵌套获取 v.mu 完成状态重置与 generation bump。
 func (v *VPNServiceManager) StopVPN() error {
-	v.mu.Lock()
-	if !v.active && activeVPN != v {
+	// 第一步：在 androidMu 下检查是否仍需停止，并 bump generation。
+	// generation bump 确保在途的 updateAndroidFD goroutine 判定为过期而跳过状态写。
+	androidMu.Lock()
+	needStop := v.active || activeVPN == v
+	if needStop {
+		// 在持有 androidMu 的情况下嵌套获取 v.mu，完成 generation bump 和状态重置。
+		// generation bump 确保在途的 updateAndroidFD goroutine 判定为过期而跳过状态写。
+		v.mu.Lock()
+		v.generation++
+		v.active = false
+		v.starting = false
+		v.tunDoneCh = nil
+		v.notifyStateChange()
 		v.mu.Unlock()
+
+		androidFD = -1
+		if activeVPN == v {
+			activeVPN = nil
+		}
+	}
+	androidMu.Unlock()
+
+	if !needStop {
 		return nil
 	}
-
-	// Bump generation before releasing the lock so any in-flight async operation
-	// from updateAndroidFD (which writes v.active after StopVPN returns) observes
-	// a stale generation and skips its state write. This closes the classic
-	// "stop-then-start" race where the goroutine resurrects `active`.
-	v.generation++
-	gen := v.generation
-	v.mu.Unlock()
 
 	v.emitLog("[Android-VPN] Stopping Android VpnService TUN tunnel")
 
 	jni.StopTun2Socks()
 	triggerAndroidStopVpnService()
 
-	androidMu.Lock()
-	androidFD = -1
-	if activeVPN == v {
-		activeVPN = nil
-	}
-	androidMu.Unlock()
-
-	v.mu.Lock()
-	v.active = false
-	v.starting = false
-	v.tunDoneCh = nil
-	v.notifyStateChange()
-	v.mu.Unlock()
-	_ = gen
 	return nil
 }
 
@@ -768,8 +801,8 @@ func (v *VPNServiceManager) StopVPN() error {
 func StartVPNWithFD(fd int, socksAddr string) {
 	emitLog("[Android-VPN] Received VpnService FD=%d (socks: %s)", fd, socksAddr)
 	if socksAddr != "" {
-		// 将 socks 地址绑定到当前 manager 实例（受 v.mu 保护），
-		// 供 updateAndroidFD 的 goroutine 使用，避免污染全局字符串。
+		// 锁顺序约定：先 androidMu 后 v.mu（与其他路径一致）。
+		// 将 socks 地址绑定到当前 manager 实例，供 updateAndroidFD 的 goroutine 使用。
 		androidMu.Lock()
 		if activeVPN != nil {
 			activeVPN.mu.Lock()
@@ -802,19 +835,13 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeNotifyServiceDestroyed(env u
 //export Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied
 func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env uintptr, thiz uintptr) {
 	emitLog("[Android-JNI] nativeOnVpnPermissionDenied called")
+	// 锁顺序约定：先 androidMu 后 v.mu（与 notifyServiceDestroyed / StartVPN / StopVPN 一致）。
+	// 在 androidMu 持有期间嵌套获取 v.mu，消除两次加锁之间的 TOCTOU 窗口。
 	androidMu.Lock()
 	v := activeVPN
 	activeVPN = nil
 	androidFD = -1
 	ch := fdReadyCh
-	androidMu.Unlock()
-
-	if ch != nil {
-		select {
-		case ch <- -1:
-		default:
-		}
-	}
 
 	if v != nil {
 		v.mu.Lock()
@@ -823,5 +850,14 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env ui
 		v.tunDoneCh = nil
 		v.notifyStateChange()
 		v.mu.Unlock()
+	}
+	androidMu.Unlock()
+
+	// 通知等待 FD 的 goroutine。
+	if ch != nil {
+		select {
+		case ch <- -1:
+		default:
+		}
 	}
 }

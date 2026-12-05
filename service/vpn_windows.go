@@ -6,6 +6,7 @@ package service
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -73,6 +74,13 @@ func runHiddenCommandRun(name string, args ...string) error {
 	return cmd.Run()
 }
 
+// escapePowerShellSingleQuote 转义 PowerShell 单引号字符串中的单引号。
+// 在 PowerShell 中，单引号字符串内的单引号通过 doubled ('') 表示。
+// 此函数用于安全地将用户可控值嵌入 PowerShell -Command 参数字符串。
+func escapePowerShellSingleQuote(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
 // CheckVPNPermission 在 Windows 上恒返回 true（系统代理无需额外授权）。
 func CheckVPNPermission() bool {
 	return true
@@ -125,11 +133,14 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		proxyServerValue = fmt.Sprintf("%s:%s", host, port)
 	}
 
+	// 对 proxyServerValue 进行 PowerShell 单引号转义，防止命令注入。
+	// PowerShell 单引号字符串内的单引号通过 doubled ('') 表示。
+	escapedProxy := escapePowerShellSingleQuote(proxyServerValue)
 	psCmd := fmt.Sprintf(
 		"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 1; "+
 			"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyServer -Value '%s'; "+
 			"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyOverride -Value 'localhost;127.*;10.*;172.16.*;192.168.*;<local>'",
-		proxyServerValue,
+		escapedProxy,
 	)
 
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
@@ -156,6 +167,8 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	v.emitLog("[Windows-SystemProxy] Disabling Windows System Proxy...")
 
+	// StopVPN 的命令不包含用户可控值，无需转义。
+	// 若未来需要添加动态参数，请使用 escapePowerShellSingleQuote() 进行转义。
 	psCmd := "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 0"
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
 	if err != nil {

@@ -4,12 +4,28 @@ package data
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
+
+// ============================================================================
+// 内嵌资产声明（集中管理）
+//
+// 所有 //go:embed 指令集中声明于此。embed 路径是相对于本文件（data/ 目录）的
+// 固定路径——这是 Go embed 的标准用法，文件必须位于包目录（或其子目录）内。
+//
+// ⚠️ 目录结构调整时（如移动 result.json 到子目录、重命名 cu/ 目录），
+// 必须同步修改下方对应的 //go:embed 路径，否则编译失败。
+// 当前目录结构约定：
+//   data/goout.json      → 默认 v2ray 配置
+//   data/geosite.dat     → 域名分流规则库
+//   data/result.json     → 移动线路节点订阅
+//   data/cu/result.json  → 联通线路节点订阅
+// ============================================================================
 
 //go:embed goout.json
 var defaultConfigFile []byte
@@ -211,20 +227,34 @@ func DefaultConfig() (*Config, error) {
 	return newDefaultConfig(), nil
 }
 
+// ErrConfigNotFound 是 LoadConfig 的哨兵错误：表示配置文件不存在。
+// 此时 LoadConfig 仍会返回可用的默认配置（回退语义），调用方应使用
+// errors.Is(err, ErrConfigNotFound) 区分"文件不存在（正常回退）"与
+// "文件损坏/权限错误（真异常）"。
+var ErrConfigNotFound = errors.New("config file not found")
+
+// LoadConfig 加载指定路径的配置文件。
+//
+// 回退语义（保留原设计）：
+//   - 文件不存在：返回 (默认配置, ErrConfigNotFound)，调用方可用 errors.Is 识别；
+//     不再内部调用 DefaultConfig()，避免 Stat/WriteFile 的重复 I/O 副作用。
+//   - 文件存在但解析失败：返回 (默认配置, 解析错误)，调用方可据此提示用户。
+//   - 文件存在且解析成功：返回 (解析后的配置, nil)。
 func LoadConfig(path string) (*Config, error) {
 	path = ResolvePath(path)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		cfg, cfgErr := DefaultConfig()
-		if cfgErr != nil {
-			return nil, fmt.Errorf("failed to load config %s: %w", path, err)
+		if os.IsNotExist(err) {
+			// 文件不存在：返回纯内存默认配置 + 哨兵错误，无 I/O 副作用。
+			return newDefaultConfig(), fmt.Errorf("%w: %s", ErrConfigNotFound, path)
 		}
-		return cfg, err
+		// 其他读取错误（权限等）：同样回退默认配置，但错误可被调用方区分。
+		return newDefaultConfig(), fmt.Errorf("failed to read config %s: %w", path, err)
 	}
-	// 文件存在且读取成功：直接解析，跳过 DefaultConfig() 的 Stat/WriteFile 副作用。
+	// 文件存在且读取成功：直接解析。
 	cfg := newDefaultConfig()
 	if err := json.Unmarshal(data, cfg); err != nil {
-		return cfg, err
+		return cfg, fmt.Errorf("failed to parse config %s: %w", path, err)
 	}
 	// 只读取执行目录下的文件：规范化 V2RayConfigPath
 	cfg.V2RayConfigPath = ResolvePath(cfg.V2RayConfigPath)

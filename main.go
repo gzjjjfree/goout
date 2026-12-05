@@ -15,16 +15,24 @@ func main() {
 	data.SetupV2rayHome()
 	core.SetupLogCapture()
 
-	defer core.CloseLog()
-
 	core.InstallStdioCapture() // ← 加这一行：在启动 V2Ray / tun2socks 之前，把 stdout/stderr 注入日志栏
 
 	a := app.NewWithID("com.gzjjjfree.goout")
 	a.Settings().SetTheme(theme.LightTheme())
 	w := a.NewWindow("GoOut - 代理与系统工具")
 
+	// 注册 app 停止回调：当所有窗口关闭、ShowAndRun 即将返回时，
+	// Fyne 会触发 SetOnStopped。在此确保日志文件被 Sync + Close，
+	// 避免异常退出时缓冲区内容丢失。CloseLog 内部幂等，可安全重复调用。
+	a.Lifecycle().SetOnStopped(func() {
+		core.CloseLog()
+	})
+
 	ui.SetupDashboard(w)
 	statusbar.AdaptStatusBar(a)
 
 	w.ShowAndRun()
+
+	// 兜底：ShowAndRun 返回后再次确保日志已关闭（CloseLog 内部幂等）。
+	core.CloseLog()
 }

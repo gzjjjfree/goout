@@ -1,3 +1,15 @@
+// jni/tun2socks.go
+//
+// 本文件封装 tun2socks v2 (xjasonlyu/tun2socks) 引擎的生命周期管理：
+//   - InitProxyContext / CancelProxyContext：管理代理引擎的全局 Context，
+//     用于点击"停止"时立即取消正在进行的转发任务（秒停）。
+//   - StartTun2Socks / StopTun2Socks：通过 engineMu 串行化引擎的
+//     Insert/Start/Stop 全局单例操作，防止并发交错破坏引擎状态。
+//
+// 注意：本文件不包含任何 JNI/CGO 绑定代码。Android 平台真正的 JNI 绑定
+// （VpnService fd 获取、Java 侧回调等）位于 service/vpn_android.go 的
+// cgo 块中；本文件仅负责纯 Go 侧的 tun2socks 引擎控制，供各平台
+// （Android fd://、Windows tun://、Linux stub）复用。
 package jni
 
 import (

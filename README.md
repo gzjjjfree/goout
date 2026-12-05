@@ -52,6 +52,26 @@ go build -o goout .
 
 > 需要 `Icon.png`、`upload-keystore.jks` 和 `bundletool` 位于仓库根目录。
 
+### Android 构建说明（VpnService manifest 注入）
+
+Android 平台需要 `GoOutVpnService` 声明在 APK 的 `AndroidManifest.xml` 中，
+但 Fyne 生成的 manifest 默认不包含该 Service。**完整的 Android 构建流程依赖
+CI 脚本中的 manifest 注入逻辑**（见 [`.github/workflows/release.yml`](.github/workflows/release.yml)
+中的 Python 注入步骤），本地开发环境无法直接复现：
+
+1. CI 使用 `apktool` 解码 Fyne 生成的 APK
+2. 将 [`android/app/src/main/AndroidManifest.xml`](android/app/src/main/AndroidManifest.xml)
+   中的 `GoOutVpnService` 声明合并进解码后的 manifest
+3. 用 `build-android-dex.sh` 编译 Go 代码为 `classes.dex` 并合并
+4. 重新编码 → zipalign → apksigner 签名
+
+**本地开发建议**：
+- 桌面平台（Linux/Windows/macOS）可直接 `go build` 开发调试，无需上述流程
+- Android 真机调试请提交代码后由 CI 构建，或使用 Android Studio 手动执行
+  apktool 解码/注入/重编码流程（参考 CI 脚本）
+- `jni/tun2socks.go` 仅包含纯 Go 侧的 tun2socks 引擎控制；真正的 JNI/CGO
+  绑定位于 `service/vpn_android.go` 的 cgo 块中（仅 Android 构建标签生效）
+
 ### 测试
 
 ```bash

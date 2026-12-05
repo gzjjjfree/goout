@@ -8,7 +8,11 @@ import (
 	"sync"
 )
 
-var iostreamMu sync.Mutex
+// stdioInitMu 保护 InstallStdioCapture 的管道初始化过程（os.Pipe 创建 +
+// os.Stdout/os.Stderr 重定向），防止并发调用时重复重定向或交错赋值。
+// 注意：它不保护日志 I/O 写入本身——日志写入由 logWriter 内部的 logFileMu
+// 以及 log.Print 自身的锁保护。
+var stdioInitMu sync.Mutex
 
 // InstallStdioCapture 重定向进程的标准输出/标准错误，逐行注入到共享日志管道。
 //
@@ -19,8 +23,8 @@ var iostreamMu sync.Mutex
 //
 // 请尽早调用（必须在启动 V2Ray / tun2socks 之前，推荐放在 main 函数最前面）。
 func InstallStdioCapture() {
-	iostreamMu.Lock()
-	defer iostreamMu.Unlock()
+	stdioInitMu.Lock()
+	defer stdioInitMu.Unlock()
 
 	redirect := func(target **os.File) {
 		r, w, err := os.Pipe()

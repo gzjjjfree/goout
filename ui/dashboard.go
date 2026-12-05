@@ -104,8 +104,10 @@ func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 func SetupDashboard(w fyne.Window) {
 	cfg, err := data.LoadConfig("config_save.json")
 	if err != nil {
-		cfg, err = data.DefaultConfig()
-		if err != nil {
+		// LoadConfig 在文件不存在/损坏时仍会返回可用的默认配置（回退语义），
+		// 这里只需记录日志；仅当 cfg 为 nil（极端情况）时才使用硬编码兜底。
+		log.Printf("[Dashboard] LoadConfig warning: %v", err)
+		if cfg == nil {
 			cfg = &data.Config{
 				V2RayConfigPath: "goout.json",
 				SocksPort:       10909,
@@ -117,7 +119,11 @@ func SetupDashboard(w fyne.Window) {
 			}
 		}
 	}
-	_, _, _, _ = resolveSharedV2RayConfig(cfg)
+	if _, _, _, cfgErr := resolveSharedV2RayConfig(cfg); cfgErr != nil {
+		// 初始化阶段配置解析失败不阻断启动（用户点"启动"时仍会再次校验并报错），
+		// 但必须记录日志，避免配置损坏时用户毫无感知。
+		log.Printf("[Dashboard] resolveSharedV2RayConfig warning: %v", cfgErr)
+	}
 
 	var logMu sync.Mutex
 	logLines := appendBoundedLogLines(nil, []string{
@@ -339,7 +345,7 @@ func SetupDashboard(w fyne.Window) {
 				log.Printf("[Dashboard] VPN button defer: calling updateStatus after StartVPN returned")
 				updateStatus()
 			})
-	
+
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("[Dashboard] VPN 启动 panic 已恢复: %v\n%s", r, debug.Stack())
@@ -348,9 +354,20 @@ func SetupDashboard(w fyne.Window) {
 					})
 				}
 			}()
-	
+
 			log.Printf("[Dashboard] VPN button clicked, vpnMgr.IsRunning()=%v", vpnMgr.IsRunning())
 			if !vpnMgr.IsRunning() {
+				// 非 Android 平台（macOS/Windows 系统代理）：系统代理指向本地 v2ray 端口，
+				// 若 v2ray 核心未运行，开启系统代理会导致全部流量黑洞（代理端口无进程监听）。
+				// 因此强制要求先启动 V2Ray 核心，再启动 VPN。
+				if runtime.GOOS != "android" && !v2rayMgr.IsRunning() {
+					log.Printf("[Dashboard] VPN start blocked: V2Ray core not running on %s", runtime.GOOS)
+					fyne.Do(func() {
+						dialog.ShowError(fmt.Errorf("请先启动 V2Ray 核心，再启动 VPN（否则系统代理将指向未运行的代理端口，导致无法上网）"), w)
+					})
+					return
+				}
+
 				// Android：启动前先查询系统 VPN 授权状态。
 				// - 已授权：直接 StartVPN（Java 侧建立 TUN 并回传 FD）。
 				// - 未授权：StartVPN 内部会拉起系统授权弹窗，用户授权后 Java 侧自动启动服务并回传 FD，无需再次点击。
@@ -446,25 +463,49 @@ func SetupDashboard(w fyne.Window) {
 		cfg.LineSelection = s
 		configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
 		cfg.V2RayConfigPath = configPath
-		// 将 line_selection 写入 goout.json（v2ray 配置），而不是写入 Config 结构
-		if content, err := os.ReadFile(configPath); err == nil {
+
+		// 将 line_selection 写入 goout.json（v2ray 配置），而不是写入 Config 结构。
+		// 任何一步失败都记录错误并在 UI 中提示用户，避免静默失败。
+		var switchErr error
+		content, err := os.ReadFile(configPath)
+		if err != nil {
+			log.Printf("[LineSwitch] 读取配置文件失败 path=%s err=%v", configPath, err)
+			switchErr = fmt.Errorf("读取配置文件失败: %w", err)
+		} else {
 			var raw map[string]interface{}
-			if json.Unmarshal(content, &raw) == nil {
+			if json.Unmarshal(content, &raw) != nil {
+				log.Printf("[LineSwitch] 解析配置文件失败 path=%s", configPath)
+				switchErr = fmt.Errorf("解析配置文件失败: %s", configPath)
+			} else {
 				raw["line_selection"] = s
-				if outBytes, err := json.MarshalIndent(raw, "", "    "); err == nil {
-					_ = os.WriteFile(configPath, outBytes, 0644)
+				outBytes, mErr := json.MarshalIndent(raw, "", "    ")
+				if mErr != nil {
+					log.Printf("[LineSwitch] 序列化配置失败 err=%v", mErr)
+					switchErr = fmt.Errorf("序列化配置失败: %w", mErr)
+				} else if wErr := os.WriteFile(configPath, outBytes, 0644); wErr != nil {
+					log.Printf("[LineSwitch] 写入配置文件失败 path=%s err=%v", configPath, wErr)
+					switchErr = fmt.Errorf("写入配置文件失败: %w", wErr)
 				}
 			}
 		}
-		_ = data.SaveConfig("config_save.json", cfg)
-		_ = data.SetLineSelectionAndWriteResult(s)
+		if switchErr == nil {
+			if sErr := data.SaveConfig("config_save.json", cfg); sErr != nil {
+				log.Printf("[LineSwitch] 保存 config_save.json 失败 err=%v", sErr)
+				switchErr = fmt.Errorf("保存 config_save.json 失败: %w", sErr)
+			}
+		}
+		if switchErr == nil {
+			if rErr := data.SetLineSelectionAndWriteResult(s); rErr != nil {
+				log.Printf("[LineSwitch] 写入 result.json 失败 err=%v", rErr)
+				switchErr = fmt.Errorf("写入 result.json 失败: %w", rErr)
+			}
+		}
 
+		if switchErr != nil {
+			dialog.ShowError(fmt.Errorf("切换线路失败：%v", switchErr), w)
+			return
+		}
 		dialog.ShowInformation("提示", "已切换线路为「"+s+"」，必须重启 v2ray 才能生效！", w)
-		// infoLabel := widget.NewLabel("已切换线路为「" + s + "」，必须重启 v2ray 才能生效！")
-		// infoLabel.Wrapping = fyne.TextWrapWord
-		// dInfo := dialog.NewCustom("提示", "确定", container.NewVBox(infoLabel), w)
-		// dInfo.Resize(fyne.NewSize(380, 150))
-		// dInfo.Show()
 	})
 	if cfg.LineSelection == "联通线路" {
 		lineSelect.SetSelected("联通线路")

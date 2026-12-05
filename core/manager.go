@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gzjjjfree/goout/data"
@@ -79,6 +80,9 @@ func CloseLog() {
 	logFileMu.Lock()
 	defer logFileMu.Unlock()
 	if globalLogFile != nil {
+		// 先 Sync 确保缓冲区内容刷盘，再 Close 释放文件句柄。
+		// 幂等设计：重复调用不会 panic（Close 已关闭的文件返回错误但被忽略）。
+		_ = globalLogFile.Sync()
 		globalLogFile.Close()
 		globalLogFile = nil
 	}
@@ -100,7 +104,11 @@ type V2rayManager struct {
 	maxLogs int
 	logs    []string
 	logMu   sync.Mutex
-	onLog   func(string)
+
+	// onLogVal 使用 atomic.Value 存储日志回调，避免 GetManager 更新回调
+	// 与 emitLog 调用之间的竞态（旧回调可能在替换后仍被调用）。
+	// 存储类型为 func(string)，读取时通过类型断言获取。
+	onLogVal atomic.Value // stores func(string)
 }
 
 type uiLogHandler struct {
@@ -131,17 +139,19 @@ func GetManager(onLog func(string)) *V2rayManager {
 	managerOnce.Do(func() {
 		globalManager = &V2rayManager{
 			maxLogs: 200,
-			onLog:   onLog,
+		}
+		if onLog != nil {
+			globalManager.onLogVal.Store(onLog)
 		}
 		globalManager.initLogHandler()
 		service.SetGlobalServiceLogHook(func(msg string) {
 			globalManager.addLog("%s", msg)
 		})
 	})
+	// 使用 atomic.Value 原子更新回调，避免与 emitLog 的竞态。
+	// atomic.Value.Store 要求类型一致，因此始终存储 func(string) 类型。
 	if onLog != nil {
-		globalManager.mu.Lock()
-		globalManager.onLog = onLog
-		globalManager.mu.Unlock()
+		globalManager.onLogVal.Store(onLog)
 	}
 
 	earlyMu.Lock()
@@ -156,20 +166,30 @@ func GetManager(onLog func(string)) *V2rayManager {
 	return globalManager
 }
 
+// getOnLog 原子读取当前日志回调。返回 nil 表示尚未设置或已被清除。
+func (m *V2rayManager) getOnLog() func(string) {
+	v := m.onLogVal.Load()
+	if v == nil {
+		return nil
+	}
+	fn, ok := v.(func(string))
+	if !ok {
+		return nil
+	}
+	return fn
+}
+
 func (m *V2rayManager) emitLog(msg string) {
-	m.mu.Lock()
-	fn := m.onLog
-	m.mu.Unlock()
-	if fn != nil {
+	if fn := m.getOnLog(); fn != nil {
 		fn(msg)
 	}
 }
 
 func (m *V2rayManager) emitLogUnfiltered(msg string) {
-	m.mu.Lock()
-	fn := m.onLog
-	m.mu.Unlock()
-	if fn != nil {
+	// emitLogUnfiltered 与 emitLog 行为一致：都通过 atomic.Value 读取回调。
+	// 保留此方法是为了语义清晰（"unfiltered" 指不经过日志过滤管道），
+	// 但底层回调存储机制相同。
+	if fn := m.getOnLog(); fn != nil {
 		fn(msg)
 	}
 }
@@ -241,6 +261,9 @@ func formatConfigForLog(cfgBytes []byte) string {
 
 // Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）
 func (m *V2rayManager) Start(configJSON []byte) (err error) {
+	// 复制一份配置快照，防止调用方在启动过程中修改/复用底层字节数组。
+	configJSON = append([]byte(nil), configJSON...)
+
 	m.emitLog("Starting V2Ray core instance...")
 
 	m.mu.Lock()
@@ -293,7 +316,7 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 			}
 		}()
 
-		instance, startErr = startInstanceWithTimeout(effectiveConfig, 20*time.Second)
+		instance, startErr = startInstanceWithTimeout(ctx, effectiveConfig, 20*time.Second)
 	}()
 
 	if startErr != nil {
@@ -387,6 +410,9 @@ func (m *V2rayManager) IsRunning() bool {
 
 // CheckConfig 使用内存中的 V2Ray 核心实例验证配置是否合法
 func (m *V2rayManager) CheckConfig(configJSON []byte) (err error) {
+	// 复制一份配置快照，防止调用方在校验过程中修改/复用底层字节数组。
+	configJSON = append([]byte(nil), configJSON...)
+
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[V2rayManager] CheckConfig panic recovered: %v\n%s", r, debug.Stack())
@@ -421,7 +447,9 @@ func (m *V2rayManager) checkConfigInMemory(configJSON []byte) (err error) {
 		}
 	}()
 
-	instance, startErr := startInstanceWithTimeout(effectiveConfig, 10*time.Second)
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer checkCancel()
+	instance, startErr := startInstanceWithTimeout(checkCtx, effectiveConfig, 10*time.Second)
 	if startErr != nil {
 		return fmt.Errorf("v2ray config check failed: %w", startErr)
 	}
@@ -468,7 +496,10 @@ func ensureV2rayLogEnabled(configJSON []byte) []byte {
 	return configJSON
 }
 
-func startInstanceWithTimeout(config []byte, timeout time.Duration) (*v2core.Instance, error) {
+// startInstanceWithTimeout 在指定超时内启动 V2Ray 实例。
+// ctx 用于取消：当 ctx 被取消或超时时，若底层 StartInstance 最终成功返回了实例，
+// 该实例会被立即 Close 以防止泄漏（无人管理的实例永远无法被 Stop）。
+func startInstanceWithTimeout(ctx context.Context, config []byte, timeout time.Duration) (*v2core.Instance, error) {
 	done := make(chan struct {
 		inst *v2core.Instance
 		err  error
@@ -491,10 +522,57 @@ func startInstanceWithTimeout(config []byte, timeout time.Duration) (*v2core.Ins
 		}{inst, err}
 	}()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case res := <-done:
 		return res.inst, res.err
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("v2ray core StartInstance timed out after %s", timeout)
+	case <-ctx.Done():
+		// ctx 被取消：等待底层启动完成（最多再等 5s），若成功则关闭实例防止泄漏。
+		select {
+		case res := <-done:
+			if res.inst != nil {
+				log.Printf("[V2rayManager] StartInstance completed after ctx cancellation; closing orphaned instance to prevent leak")
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("[V2rayManager] orphaned instance Close panic: %v", r)
+						}
+					}()
+					_ = res.inst.Close()
+				}()
+			}
+			if res.err != nil {
+				return nil, res.err
+			}
+			return nil, fmt.Errorf("v2ray core StartInstance cancelled by context: %w", ctx.Err())
+		case <-time.After(5 * time.Second):
+			log.Printf("[V2rayManager] StartInstance still pending after ctx cancellation + 5s grace; instance may leak")
+			return nil, fmt.Errorf("v2ray core StartInstance cancelled by context: %w", ctx.Err())
+		}
+	case <-timer.C:
+		// 超时：同样等待底层启动完成（最多再等 5s），若成功则关闭实例防止泄漏。
+		select {
+		case res := <-done:
+			if res.inst != nil {
+				log.Printf("[V2rayManager] StartInstance completed after timeout; closing orphaned instance to prevent leak")
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("[V2rayManager] orphaned instance Close panic: %v", r)
+						}
+					}()
+					_ = res.inst.Close()
+				}()
+			}
+			if res.err != nil {
+				return nil, res.err
+			}
+			return nil, fmt.Errorf("v2ray core StartInstance timed out after %s", timeout)
+		case <-time.After(5 * time.Second):
+			log.Printf("[V2rayManager] StartInstance still pending after timeout + 5s grace; instance may leak")
+			return nil, fmt.Errorf("v2ray core StartInstance timed out after %s", timeout)
+		}
 	}
 }
