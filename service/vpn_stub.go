@@ -35,8 +35,8 @@ func CheckVPNPermission() bool {
 	return true
 }
 
-// SetExcludedApps 在非 Android 平台为 no-op（按 APP 排除仅 Android 支持）。
-func SetExcludedApps(packageNames []string) error {
+// SetProxyApps 在非 Android 平台为 no-op（按 APP 代理仅 Android 支持）。
+func SetProxyApps(packageNames []string) error {
 	return nil
 }
 

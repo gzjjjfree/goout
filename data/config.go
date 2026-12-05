@@ -143,7 +143,7 @@ type Config struct {
 	Subscriptions   []string `json:"subscriptions"`
 	RoutingBypass   []string `json:"routing_bypass"`
 	LineSelection   string   `json:"line_selection"`
-	ExcludedApps    []string `json:"excluded_apps"`
+	ProxyApps       []string `json:"proxy_apps"`
 }
 
 func getWritableDir(subPath ...string) string {
@@ -207,7 +207,7 @@ func newDefaultConfig() *Config {
 		Subscriptions:   []string{},
 		RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
 		LineSelection:   "移动线路",
-		ExcludedApps:    []string{},
+		ProxyApps:       []string{},
 	}
 }
 

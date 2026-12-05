@@ -141,23 +141,23 @@ static void androidStartVpnService(uintptr_t envPtr, uintptr_t activityPtr, cons
     (*env)->DeleteLocalRef(env, cls);
 }
 
-static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, const char **packageNames, int count) {
+static void androidSetProxyApps(uintptr_t envPtr, uintptr_t activityPtr, const char **packageNames, int count) {
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
     if (!env || !activity) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: invalid env=%p or activity=%p", env, activity);
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: invalid env=%p or activity=%p", env, activity);
         return;
     }
     goout_cache_jvm_and_activity(env, activity);
     jclass cls = goout_findVpnServiceClass(env, activity);
     if (!cls) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: FindClass/LoadClass GoOutVpnService failed");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: FindClass/LoadClass GoOutVpnService failed");
         return;
     }
-    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setExcludedApps",
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setProxyApps",
                                               "(Ljava/util/List;)V");
     if (!mid) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: GetStaticMethodID setExcludedApps failed");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: GetStaticMethodID setProxyApps failed");
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionDescribe(env);
             (*env)->ExceptionClear(env);
@@ -169,7 +169,7 @@ static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, cons
     // 构建 java.util.ArrayList<String>
     jclass listClass = (*env)->FindClass(env, "java/util/ArrayList");
     if (!listClass) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: FindClass ArrayList failed");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: FindClass ArrayList failed");
         (*env)->DeleteLocalRef(env, cls);
         return;
     }
@@ -177,7 +177,7 @@ static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, cons
     jobject list = (*env)->NewObject(env, listClass, listCtor);
     (*env)->DeleteLocalRef(env, listClass);
     if (!list) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: NewObject ArrayList failed");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: NewObject ArrayList failed");
         (*env)->DeleteLocalRef(env, cls);
         return;
     }
@@ -185,7 +185,7 @@ static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, cons
     jclass stringClass = (*env)->FindClass(env, "java/lang/String");
     jmethodID addMethod = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, list), "add", "(Ljava/lang/Object;)Z");
     if (!addMethod || !stringClass) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetExcludedApps: GetMethodID add failed");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: GetMethodID add failed");
         (*env)->DeleteLocalRef(env, list);
         (*env)->DeleteLocalRef(env, cls);
         return;
@@ -202,11 +202,11 @@ static void androidSetExcludedApps(uintptr_t envPtr, uintptr_t activityPtr, cons
 
     (*env)->CallStaticVoidMethod(env, cls, mid, list);
     if ((*env)->ExceptionCheck(env)) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "exception thrown by Java setExcludedApps");
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "exception thrown by Java setProxyApps");
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
     } else {
-        __android_log_print(ANDROID_LOG_INFO, GOOUT_LOG_TAG, "Java setExcludedApps returned normally (count=%d)", count);
+        __android_log_print(ANDROID_LOG_INFO, GOOUT_LOG_TAG, "Java setProxyApps returned normally (count=%d)", count);
     }
     (*env)->DeleteLocalRef(env, list);
     (*env)->DeleteLocalRef(env, cls);
@@ -376,9 +376,10 @@ func WaitForAndroidFD(timeout time.Duration) (int, bool) {
 	}
 }
 
-// SetExcludedApps 通过 JNI 让 Android 宿主设置排除出 TUN 的 APP 包名列表。
-// packageNames 为空时清空排除列表。
-func SetExcludedApps(packageNames []string) error {
+// SetProxyApps 通过 JNI 让 Android 宿主设置进入代理（VPN）的 APP 包名列表。
+// 只有列表中的应用流量才会经过 TUN（tun2socks/v2ray），其余应用绕过 VPN 直连。
+// packageNames 为空时表示代理全部应用（不限制）。
+func SetProxyApps(packageNames []string) error {
 	if len(packageNames) == 0 {
 		packageNames = []string{}
 	}
@@ -406,11 +407,11 @@ func SetExcludedApps(packageNames []string) error {
 		if len(cStrings) > 0 {
 			cArrayPtr = (**C.char)(unsafe.Pointer(&cStrings[0]))
 		}
-		C.androidSetExcludedApps(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), cArrayPtr, C.int(len(packageNames)))
+		C.androidSetProxyApps(C.uintptr_t(ac.Env), C.uintptr_t(ac.Ctx), cArrayPtr, C.int(len(packageNames)))
 		return nil
 	})
 	if err != nil {
-		emitLog("[Android-VPN] SetExcludedApps failed: %v", err)
+		emitLog("[Android-VPN] SetProxyApps failed: %v", err)
 	}
 	return err
 }
@@ -423,7 +424,7 @@ type InstalledApp struct {
 }
 
 // GetInstalledApps 通过 JNI 获取已安装应用列表（名称+包名）。
-// 返回所有已安装的应用（含系统应用），仅排除本应用。
+// 返回所有已安装的应用（含系统应用），仅排除本应用（GoOut 自身，避免 VPN 流量循环）。
 func GetInstalledApps() ([]InstalledApp, error) {
 	var result []InstalledApp
 	err := driver.RunNative(func(ctx any) error {

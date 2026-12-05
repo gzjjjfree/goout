@@ -86,20 +86,18 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	tunIPEntry := widget.NewEntry()
 	tunIPEntry.SetText(cfg.TunIP)
 
-	// 排除 APP 包名列表（仅 Android 支持按 APP 排除）
-	var excludeSelfCheck *widget.Check
+	// 代理 APP 包名列表（仅 Android 支持按 APP 代理，白名单模式）
+	// 注意：GoOut 自身应用永远不进 VPN（避免 VPN 流量循环），因此不在 UI 中显示，
+	// 也不会出现在代理列表中。
 	var appCheckMap map[string]*widget.Check // package -> check widget
 	var mainTabContainer *fyne.Container
 
-	// 获取当前排除列表（统一接口）
-	getExcludedApps := func() []string {
+	// 获取当前代理列表（统一接口）
+	getProxyApps := func() []string {
 		if runtime.GOOS != "android" || appCheckMap == nil {
 			return []string{}
 		}
 		var result []string
-		if excludeSelfCheck != nil && excludeSelfCheck.Checked {
-			result = append(result, "com.gzjjjfree.goout")
-		}
 		for pkg, chk := range appCheckMap {
 			if chk.Checked {
 				result = append(result, pkg)
@@ -108,24 +106,19 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		return result
 	}
 
-	// 设置排除列表（统一接口）
-	setExcludedApps := func(apps []string) {
+	// 设置代理列表（统一接口）
+	setProxyApps := func(apps []string) {
 		if runtime.GOOS != "android" || appCheckMap == nil {
 			return
 		}
-		// 更新复选框状态
-		selfChecked := false
+		// 更新复选框状态（自身包名即使出现在旧配置中也忽略）
 		for _, pkg := range apps {
 			if pkg == "com.gzjjjfree.goout" {
-				selfChecked = true
 				continue
 			}
 			if chk, ok := appCheckMap[pkg]; ok {
 				chk.SetChecked(true)
 			}
-		}
-		if excludeSelfCheck != nil {
-			excludeSelfCheck.SetChecked(selfChecked)
 		}
 	}
 
@@ -135,29 +128,29 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		},
 	}
 
-	// 构建排除 APP 区域
-	var excludedScroll *container.Scroll
+	// 构建代理 APP 区域
+	var proxyScroll *container.Scroll
 	var showSystemAppsCheck *widget.Check
 	var allApps []service.InstalledApp
 	if runtime.GOOS == "android" {
 		// Android：加载已安装应用列表
-		excludedScroll = container.NewVScroll(container.NewVBox(
+		proxyScroll = container.NewVScroll(container.NewVBox(
 			widget.NewLabel("正在加载已安装应用列表..."),
 		))
 
 		// 重建应用复选框列表（根据"显示系统应用"开关过滤）
 		rebuildAppList := func() {
 			showSystem := showSystemAppsCheck == nil || showSystemAppsCheck.Checked
-			checkBoxes := make([]fyne.CanvasObject, 0, len(allApps)+2)
+			checkBoxes := make([]fyne.CanvasObject, 0, len(allApps)+1)
 
 			// 显示系统应用开关
 			checkBoxes = append(checkBoxes, showSystemAppsCheck)
 
-			// GoOut 自身复选框
-			checkBoxes = append(checkBoxes, excludeSelfCheck)
-
-			// 已安装应用复选框（过滤系统应用）
+			// 已安装应用复选框（过滤系统应用；GoOut 自身不显示，永远不进 VPN）
 			for _, app := range allApps {
+				if app.Package == "com.gzjjjfree.goout" {
+					continue
+				}
 				if app.System && !showSystem {
 					continue
 				}
@@ -168,8 +161,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				checkBoxes = append(checkBoxes, chk)
 			}
 
-			excludedScroll.Content = container.NewVBox(checkBoxes...)
-			excludedScroll.Refresh()
+			proxyScroll.Content = container.NewVBox(checkBoxes...)
+			proxyScroll.Refresh()
 		}
 
 		// 异步加载应用列表
@@ -178,8 +171,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			if err != nil {
 				log.Printf("[Settings] GetInstalledApps error: %v", err)
 				fyne.Do(func() {
-					excludedScroll.Content = widget.NewLabel("加载应用列表失败: " + err.Error())
-					excludedScroll.Refresh()
+					proxyScroll.Content = widget.NewLabel("加载应用列表失败: " + err.Error())
+					proxyScroll.Refresh()
 				})
 				return
 			}
@@ -195,14 +188,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				})
 				showSystemAppsCheck.SetChecked(false)
 
-				// GoOut 自身复选框
-				excludeSelfCheck = widget.NewCheck("排除 GoOut 自身应用", func(checked bool) {
-					// 复选框状态变化时，无需同步（getExcludedApps 会读取当前状态）
-				})
-				// 默认勾选自身包名；用户可手动取消勾选
-				excludeSelfCheck.SetChecked(true)
-
-				// 已安装应用复选框（全部创建，过滤由 rebuildAppList 负责）
+				// 已安装应用复选框（全部创建，过滤由 rebuildAppList 负责；
+				// GoOut 自身应用不创建复选框，永远不进 VPN）
 				for _, app := range apps {
 					pkg := app.Package
 					name := app.Name
@@ -210,11 +197,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 						name = pkg
 					}
 					chk := widget.NewCheck(fmt.Sprintf("%s (%s)", name, pkg), func(checked bool) {
-						// 复选框状态变化时，无需同步（getExcludedApps 会读取当前状态）
+						// 复选框状态变化时，无需同步（getProxyApps 会读取当前状态）
 					})
 					// 初始化复选框状态
-					for _, excluded := range cfg.ExcludedApps {
-						if strings.TrimSpace(excluded) == pkg {
+					for _, proxyPkg := range cfg.ProxyApps {
+						if strings.TrimSpace(proxyPkg) == pkg {
 							chk.SetChecked(true)
 							break
 						}
@@ -227,15 +214,15 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		}()
 	}
 
-	// 构建主设置 tab：仅 Android 显示排除 APP 区域
+	// 构建主设置 tab：仅 Android 显示代理 APP 区域
 	if runtime.GOOS == "android" {
 		header := container.NewVBox(
 			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			mainForm,
 			widget.NewSeparator(),
-			widget.NewLabelWithStyle("排除 APP 包名（勾选要排除的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabelWithStyle("代理 APP 包名（勾选要进入代理的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		)
-		mainTabContainer = container.NewBorder(header, nil, nil, nil, excludedScroll)
+		mainTabContainer = container.NewBorder(header, nil, nil, nil, proxyScroll)
 	} else {
 		mainTabContainer = container.NewVBox(
 			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -999,13 +986,13 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		cfg.TunIP = tunIPEntry.Text
 		vpnMgr.SetTunIP(cfg.TunIP)
 
-		// 解析排除 APP 包名列表
-		cfg.ExcludedApps = getExcludedApps()
+		// 解析代理 APP 包名列表
+		cfg.ProxyApps = getProxyApps()
 
-		// Android：保存后立即同步排除 APP 列表到 Java 侧
+		// Android：保存后立即同步代理 APP 列表到 Java 侧
 		if runtime.GOOS == "android" {
-			if err := service.SetExcludedApps(cfg.ExcludedApps); err != nil {
-				log.Printf("[Settings] SetExcludedApps warning: %v", err)
+			if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
+				log.Printf("[Settings] SetProxyApps warning: %v", err)
 			}
 		}
 
@@ -1147,12 +1134,12 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			cfg.TunIP = "10.0.0.2"
 			tunIPEntry.SetText(cfg.TunIP)
 
-			// 重置排除 APP 列表
-			cfg.ExcludedApps = []string{}
-			setExcludedApps([]string{})
+			// 重置代理 APP 列表
+			cfg.ProxyApps = []string{}
+			setProxyApps([]string{})
 			if runtime.GOOS == "android" {
-				if err := service.SetExcludedApps(cfg.ExcludedApps); err != nil {
-					log.Printf("[Settings] SetExcludedApps warning: %v", err)
+				if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
+					log.Printf("[Settings] SetProxyApps warning: %v", err)
 				}
 			}
 

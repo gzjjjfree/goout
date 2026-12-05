@@ -13,7 +13,7 @@ import java.util.List;
 
 /**
  * Android VpnService 宿主：负责调起系统 VPN、建立 TUN 接口，
- * 支持按 APP 包名排除特定应用，并通过 JNI 把真实 fd 传回 Go 侧。
+ * 支持按 APP 包名指定进入代理的应用（白名单模式），并通过 JNI 把真实 fd 传回 Go 侧。
  */
 public class GoOutVpnService extends VpnService {
     private static final String TAG = "GoOutVpnService";
@@ -23,9 +23,10 @@ public class GoOutVpnService extends VpnService {
     private static GoOutVpnService sInstance;
     private static String currentSocksAddr = "127.0.0.1:10909";
 
-    // 需要排除出 TUN 路由的 APP 包名列表（例如 "com.tencent.mm"）。
-    // 通过 setExcludedApps 设置，在 startVpn 中循环调用 addDisallowedApplication。
-    private static List<String> excludedApps = new ArrayList<>();
+    // 需要进入代理（VPN）的 APP 包名列表（例如 "com.tencent.mm"）。
+    // 通过 setProxyApps 设置，在 startVpn 中循环调用 addAllowedApplication。
+    // 列表为空时表示代理全部应用（不限制）。
+    private static List<String> proxyApps = new ArrayList<>();
 
     static {
         try {
@@ -48,12 +49,13 @@ public class GoOutVpnService extends VpnService {
     }
 
     /**
-     * 设置需要排除出 TUN 路由的 APP 包名列表（例如 "com.tencent.mm"）。
-     * 被排除的应用流量将完全绕过 TUN 接口，不经过 tun2socks/v2ray。
+     * 设置需要进入代理（VPN）的 APP 包名列表（例如 "com.tencent.mm"）。
+     * 只有列表中的应用流量才会经过 TUN 接口（tun2socks/v2ray），
+     * 其余应用流量绕过 VPN 直连。列表为空时表示代理全部应用。
      */
-    public static void setExcludedApps(List<String> packageNames) {
+    public static void setProxyApps(List<String> packageNames) {
         if (packageNames == null || packageNames.isEmpty()) {
-            excludedApps = new ArrayList<>();
+            proxyApps = new ArrayList<>();
             return;
         }
         List<String> normalized = new ArrayList<>();
@@ -67,14 +69,14 @@ public class GoOutVpnService extends VpnService {
             }
             normalized.add(trimmed);
         }
-        excludedApps = normalized;
-        Log.i(TAG, "setExcludedApps: " + excludedApps);
+        proxyApps = normalized;
+        Log.i(TAG, "setProxyApps: " + proxyApps);
     }
 
     /**
      * 获取已安装应用列表，返回 JSON 字符串。
      * 格式: [{"name":"应用名","package":"包名","system":true/false}, ...]
-     * 返回所有已安装的应用（含系统应用），仅排除本应用。
+     * 返回所有已安装的应用（含系统应用），仅排除本应用（GoOut 自身）。
      */
     public static String getInstalledApps(Context context) {
         if (context == null) {
@@ -89,7 +91,7 @@ public class GoOutVpnService extends VpnService {
             boolean first = true;
             for (android.content.pm.ApplicationInfo app : apps) {
                 if (app == null || app.packageName == null) continue;
-                // 仅排除本应用（自身应用由 UI 的"排除 GoOut 自身应用"复选框单独处理）
+                // 仅排除本应用：GoOut 自身永远不进 VPN（避免 VPN 流量循环），UI 中也不显示
                 if (app.packageName.equals(selfPackage)) continue;
                 String label = "";
                 try {
@@ -294,22 +296,29 @@ public class GoOutVpnService extends VpnService {
             builder.setSession("GoOut")
                     .addAddress("10.0.0.2", 24);
 
-            // 循环排除用户指定的 APP 包名（含 GoOut 自身，若用户选择排除）
-            if (excludedApps != null && !excludedApps.isEmpty()) {
-                for (String pkgName : excludedApps) {
+            // 白名单模式：只有列表中的应用进入 VPN（代理），其余应用绕过 TUN 直连。
+            // 列表为空时不限制，代理全部应用。
+            // GoOut 自身应用永远不进 VPN（避免 VPN 流量循环），即使被误加入列表也强制排除。
+            if (proxyApps != null && !proxyApps.isEmpty()) {
+                for (String pkgName : proxyApps) {
                     if (pkgName == null || pkgName.trim().isEmpty()) {
                         continue;
                     }
+                    String pkg = pkgName.trim();
+                    if (pkg.equals(getPackageName())) {
+                        Log.i(TAG, "startVpn: skip self package " + pkg + " (avoid VPN loop)");
+                        continue;
+                    }
                     try {
-                        builder.addDisallowedApplication(pkgName.trim());
-                        Log.i(TAG, "startVpn: disallowed package " + pkgName + " from VPN");
+                        builder.addAllowedApplication(pkg);
+                        Log.i(TAG, "startVpn: allowed package " + pkg + " through VPN");
                     } catch (Throwable t) {
-                        Log.w(TAG, "startVpn: addDisallowedApplication failed for " + pkgName + ", continuing", t);
+                        Log.w(TAG, "startVpn: addAllowedApplication failed for " + pkg + ", continuing", t);
                     }
                 }
             }
 
-            // 接管全部路由；按 APP 包名排除的应用流量将绕过 TUN
+            // 接管全部路由；白名单模式下未允许的应用流量将绕过 TUN
             builder.addRoute("0.0.0.0", 0);
 
             mInterface = builder.establish();
