@@ -792,6 +792,22 @@ public class AppClassificationActivity extends Activity
     // 列表适配器
     // ------------------------------------------------------------------
 
+    /** 列表行视图持有者：缓存子视图引用与当前 position，避免 findViewById 与复用错位。 */
+    private static class RowHolder {
+        final CheckBox cb;
+        final TextView name;
+        final TextView pkg;
+        final TextView sysTag;
+        int position;
+
+        RowHolder(CheckBox cb, TextView name, TextView pkg, TextView sysTag) {
+            this.cb = cb;
+            this.name = name;
+            this.pkg = pkg;
+            this.sysTag = sysTag;
+        }
+    }
+
     private class AppListAdapter extends BaseAdapter {
         private final Activity activity;
         private final int tabIndex;
@@ -813,9 +829,11 @@ public class AppClassificationActivity extends Activity
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
+            RowHolder holder;
             LinearLayout row;
             if (convertView instanceof LinearLayout) {
                 row = (LinearLayout) convertView;
+                holder = (RowHolder) row.getTag();
             } else {
                 row = new LinearLayout(activity);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -830,7 +848,12 @@ public class AppClassificationActivity extends Activity
 
                 // 复选框（总览栏用于多选；分类栏用于勾选白名单）
                 CheckBox cb = new CheckBox(activity);
-                cb.setClickable(false); // 点击事件由行级处理
+                // 关键修复：CheckBox 默认 clickable=true，会拦截触摸事件，
+                // 导致 ListView 的 OnItemClickListener 永远不触发（点击被 CheckBox 消费）。
+                // 必须同时禁用 clickable 与 focusable，确保点击事件落到 ListView 行级。
+                cb.setClickable(false);
+                cb.setFocusable(false);
+                cb.setLongClickable(false);
                 row.addView(cb, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -867,15 +890,39 @@ public class AppClassificationActivity extends Activity
                 row.addView(sysTag, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-                row.setTag(new Object[]{cb, name, pkg, sysTag});
+                holder = new RowHolder(cb, name, pkg, sysTag);
+                row.setTag(holder);
+
+                // 行级点击：点击整行任意位置（包括复选框区域）都触发选中切换。
+                // 由于 CheckBox 已禁用点击，事件会落到行视图；这里显式处理，
+                // 避免依赖 ListView 的 OnItemClickListener（某些 ROM 上可能不触发）。
+                // 注意：position 是 getView 的参数，ListView 复用 convertView 时
+                // 必须用 holder.position 保存最新 position，否则点击会操作到错误的行。
+                row.setOnClickListener(v -> {
+                    RowHolder h = (RowHolder) ((LinearLayout) v).getTag();
+                    int pos = h.position;
+                    if (tabIndex == TAB_OVERVIEW) {
+                        toggleSelection(tabIndex, pos);
+                    } else {
+                        toggleChecked(tabIndex, pos);
+                    }
+                });
+                row.setOnLongClickListener(v -> {
+                    RowHolder h = (RowHolder) ((LinearLayout) v).getTag();
+                    showLongPressMenu(tabIndex, h.position);
+                    return true;
+                });
             }
 
+            // 每次 getView 都刷新 holder 的 position（ListView 复用 convertView 时
+            // position 会变化，必须刷新，否则点击会操作到错误的行）
+            holder.position = position;
+
             AppClassificationViewModel.AppItem item = items.get(position);
-            Object[] tags = (Object[]) row.getTag();
-            CheckBox cb = (CheckBox) tags[0];
-            TextView name = (TextView) tags[1];
-            TextView pkg = (TextView) tags[2];
-            TextView sysTag = (TextView) tags[3];
+            CheckBox cb = holder.cb;
+            TextView name = holder.name;
+            TextView pkg = holder.pkg;
+            TextView sysTag = holder.sysTag;
 
             // 按勾选状态区分两种文本显示策略：
             // - 未勾选：固定宽度、单行省略号截断（overflow hidden），不撑宽容器；
@@ -929,6 +976,9 @@ public class AppClassificationActivity extends Activity
             toggleChecked(tabIndex, position);
             return;
         }
+        if (position < 0 || position >= adapters[tabIndex].getCount()) {
+            return;
+        }
         AppClassificationViewModel.AppItem item = adapters[tabIndex].getItem(position);
         // 修复：必须通过 ViewModel 的方法操作内部真实 selection 集合。
         // 此前直接修改 getSelection() 返回的防御性副本，导致选中状态永远不生效。
@@ -938,6 +988,9 @@ public class AppClassificationActivity extends Activity
     }
 
     private void toggleChecked(int tabIndex, int position) {
+        if (position < 0 || position >= adapters[tabIndex].getCount()) {
+            return;
+        }
         AppClassificationViewModel.AppItem item = adapters[tabIndex].getItem(position);
         viewModel.toggleChecked(item.packageName);
         // ViewModel 会回调 onStateChanged 刷新全部栏
@@ -1054,6 +1107,9 @@ public class AppClassificationActivity extends Activity
     }
 
     private void showLongPressMenu(int tabIndex, int position) {
+        if (position < 0 || position >= adapters[tabIndex].getCount()) {
+            return;
+        }
         AppClassificationViewModel.AppItem item = adapters[tabIndex].getItem(position);
         String[] options;
         if (tabIndex == TAB_OVERVIEW) {
