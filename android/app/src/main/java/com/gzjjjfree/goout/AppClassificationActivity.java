@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
@@ -45,7 +46,7 @@ import java.util.Set;
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
  *   <li><b>总览</b>：所有尚未归类的普通应用（系统应用不在此栏）。核心职责是分流：
- *       用户勾选后通过列表右侧的固定按钮（→ 可能代理 / → 不可能代理）把应用分配到
+ *       用户勾选后通过列表右侧的固定按钮（→ 代理 / → 不代理）把应用分配到
  *       第二栏或第三栏；分配后从本栏移出。分类栏右侧另有「→ 总览」按钮可移回。</li>
  *   <li><b>可能会进入代理</b>：勾选机制，勾选即进入代理白名单。</li>
  *   <li><b>不可能进入代理</b>：勾选机制。⚠ 语义澄清：本栏名称表达的是"用户判断该应用
@@ -77,6 +78,29 @@ public class AppClassificationActivity extends Activity
     private static final int TAB_NEVER_PROXY = 2;
     private static final int TAB_SYSTEM = 3;
     private static final int TAB_COUNT = 4;
+
+    // ------------------------------------------------------------------
+    // 字符串常量（统一维护界面文案，避免硬编码散落在布局代码中）。
+    // 说明：本项目 APK 由 Fyne/Go 构建流程注入单个 classes.dex，
+    // 无法引入 AndroidX AppCompat，也没有 res/values/strings.xml 资源
+    // 编译流程（CI 仅 javac + d8），因此用 Java 常量集中管理文案；
+    // 若未来迁移到标准 Gradle 工程，应把这些常量迁移到
+    // res/values/strings.xml（默认中文）与 res/values-en/strings.xml
+    // （英文翻译），并改用 getString() 读取。
+    // ------------------------------------------------------------------
+
+    /** 总览栏固定按钮：把选中应用分流到「可能代理」栏。 */
+    static final String SIDE_BTN_MOVE_TO_PROXY = "→ 代理";
+    /** 总览栏固定按钮：把选中应用分流到「不可能代理」栏。 */
+    static final String SIDE_BTN_MOVE_TO_NO_PROXY = "→ 不代理";
+    /** 上述按钮的无障碍描述（TalkBack 朗读），与按钮文案语义一致。 */
+    static final String SIDE_BTN_MOVE_TO_PROXY_DESC = "分流到可能代理";
+    static final String SIDE_BTN_MOVE_TO_NO_PROXY_DESC = "分流到不可能代理";
+    /** 分类栏固定按钮：把本栏应用移回总览。 */
+    static final String SIDE_BTN_MOVE_TO_OVERVIEW = "→ 总览";
+    static final String SIDE_BTN_MOVE_TO_OVERVIEW_DESC = "移回总览";
+    /** 顶部返回按钮的无障碍描述。 */
+    static final String BACK_BUTTON_DESC = "返回上一级";
 
     /** 仿 Fyne AppTabs 配色：选中蓝色 / 未选中灰色 / 底部指示条。 */
     private static final String TAB_ACTIVE_COLOR = "#1976D2";
@@ -113,9 +137,9 @@ public class AppClassificationActivity extends Activity
     private Button btnInvertSelect;
     private Button btnApplyWhitelist;
 
-    // 右侧固定分流按钮（总览栏：→ 可能代理 / → 不可能代理；分类栏：→ 总览）
+    // 右侧固定分流按钮（总览栏：→ 代理 / → 不代理；分类栏：→ 总览）
     private Button[] sideButtons = new Button[TAB_COUNT];
-    /** 总览栏有两个侧边按钮（→ 可能代理 / → 不可能代理），禁用状态需同时更新。 */
+    /** 总览栏有两个侧边按钮（→ 代理 / → 不代理），禁用状态需同时更新。 */
     private Button[] overviewSideButtons = new Button[0];
     private LinearLayout[] sideButtonColumns = new LinearLayout[TAB_COUNT];
     private LinearLayout[] tabContentRows = new LinearLayout[TAB_COUNT];
@@ -161,6 +185,41 @@ public class AppClassificationActivity extends Activity
         viewModel.shutdown();
     }
 
+    /**
+     * 系统返回键 / 手势返回 / 预测性返回手势的统一出口。
+     *
+     * <p>返回策略（与 buildUi 中工具栏注释一致）：
+     * <ul>
+     *   <li>只调用一次 {@link #finish()}，仅出栈一层，回到上一级页面；
+     *       不会重复 pop，也不会退出整个应用（本 Activity 由 Go/Fyne 侧
+     *       通过 JNI 以 FLAG_ACTIVITY_NEW_TASK 启动，finish 后回到启动方）。</li>
+     *   <li>本界面所有分类/勾选操作均通过 {@link AppClassificationStore}
+     *       即时持久化，不存在未保存的草稿，因此无需保存确认，直接返回。
+     *       选择"无需确认"的原因：数据模型为即时写入的键值对，没有事务性
+     *       编辑会话，确认框只会增加操作成本。</li>
+     *   <li>调用 super.onBackPressed() 让框架完成默认出栈行为，
+     *       避免自行 finish 与框架默认行为叠加导致的双重出栈。</li>
+     * </ul>
+     */
+    @Override
+    @SuppressWarnings("deprecation") // 项目未引入 AndroidX appcompat，OnBackPressedDispatcher 不可用；
+                                     // Activity.onBackPressed 是框架级返回回调，系统返回键/手势/预测性返回
+                                     // 手势最终都会回调到这里（API 33+ 默认行为亦然），单一出口即可。
+    public void onBackPressed() {
+        // 若软键盘处于展开状态，第一次返回先收起键盘（Android 框架默认行为，
+        // 这里显式处理以保证与预测性返回手势一致）。
+        View focus = getCurrentFocus();
+        if (focus != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && imm.isActive(focus)) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+                focus.clearFocus();
+                return;
+            }
+        }
+        super.onBackPressed();
+    }
+
     // ------------------------------------------------------------------
     // UI 构建
     // ------------------------------------------------------------------
@@ -170,20 +229,60 @@ public class AppClassificationActivity extends Activity
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#F5F5F5"));
 
-        // 顶部标题 + 说明
+        // 顶部工具栏：返回箭头 + 标题。
+        // 返回能力说明：
+        // 1. 点击返回箭头 → finish()，只出栈一层，回到上一级（Go/Fyne 侧通过
+        //    JNI 启动本 Activity 时携带 FLAG_ACTIVITY_NEW_TASK，本 Activity
+        //    位于任务栈顶，finish() 即回到启动它的界面）。
+        // 2. 系统返回键 / 手势返回 / 预测性返回手势：Android 13+ 的
+        //    OnBackPressedDispatcher 与旧版 onKeyDown(KEYCODE_BACK) 最终都
+        //    走 Activity 的返回回调；这里重写 onBackPressed() 统一处理，
+        //    内部只调用一次 finish()，不会重复 pop、不会退出整个应用。
+        //    （本项目未引入 AndroidX appcompat，OnBackPressedDispatcher
+        //    不可用；Activity.onBackPressed 是框架级回调，系统返回键、
+        //    手势返回与预测性返回手势在 API < 33 时均会回调到它，
+        //    API 33+  predictive back 默认行为也是触发 onBackPressed，
+        //    因此单一出口即可覆盖全部返回路径。）
+        // 3. 未保存改动策略：本界面的所有分类/勾选操作都通过
+        //    AppClassificationStore 即时持久化（SharedPreferences），
+        //    不存在"未保存的草稿"，因此返回前无需保存确认，直接 finish()。
+        //    选择"自动放弃/无需确认"的原因：数据模型是即时写入的键值对，
+        //    没有事务性编辑会话，弹确认框反而增加操作成本。
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setBackgroundColor(Color.WHITE);
+        toolbar.setElevation(dp(2));
+        toolbar.setLayoutParams(lpMatchWrap());
+
+        TextView btnBack = new TextView(this);
+        btnBack.setText("←");
+        btnBack.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        btnBack.setTypeface(null, Typeface.BOLD);
+        btnBack.setTextColor(Color.parseColor("#1976D2"));
+        btnBack.setGravity(Gravity.CENTER);
+        btnBack.setPadding(dp(16), dp(10), dp(16), dp(10));
+        btnBack.setContentDescription(BACK_BUTTON_DESC);
+        btnBack.setOnClickListener(v -> finish());
+        toolbar.addView(btnBack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         TextView title = new TextView(this);
         title.setText("应用代理分类");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        title.setPadding(dp(16), dp(12), dp(16), dp(4));
-        root.addView(title, lpMatchWrap());
+        title.setTypeface(null, Typeface.BOLD);
+        title.setPadding(dp(4), dp(12), dp(16), dp(12));
+        toolbar.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        root.addView(toolbar);
 
         TextView subtitle = new TextView(this);
         subtitle.setText("勾选 = 进入代理白名单。第三栏「不可能进入代理」指用户判断该应用无需代理，" +
                 "但勾选同样表示放行；未勾选 = 不处理。");
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         subtitle.setTextColor(Color.parseColor("#666666"));
-        subtitle.setPadding(dp(16), 0, dp(16), dp(8));
+        subtitle.setPadding(dp(16), dp(8), dp(16), dp(8));
         root.addView(subtitle, lpMatchWrap());
 
         // 顶部标签行 + 下方内容区（仿 Fyne AppTabs 风格：
@@ -380,7 +479,7 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("勾选应用后，用右侧按钮分流到「可能代理」或「不可能代理」。未分类的应用不会进入代理。");
+        hint.setText("勾选应用后，用右侧按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
@@ -414,19 +513,23 @@ public class AppClassificationActivity extends Activity
 
         contentRow.addView(listContainer);
 
-        // 右侧固定按钮列：→ 可能代理 / → 不可能代理（竖向排列，位置固定）
+        // 右侧固定按钮列：→ 代理 / → 不代理（竖向排列，位置固定）
+        // 文案通过字符串常量统一维护（见类顶部 SIDE_BTN_* 常量），
+        // 不硬编码在布局代码中；contentDescription 同步设置，供 TalkBack 朗读。
         LinearLayout sideColumn = new LinearLayout(this);
         sideColumn.setOrientation(LinearLayout.VERTICAL);
         sideColumn.setGravity(Gravity.TOP | Gravity.END);
         sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
         sideButtonColumns[TAB_OVERVIEW] = sideColumn;
 
-        Button btnMaybe = makeSideButton("→ 可能代理", Color.parseColor("#9C6ADE"));
+        Button btnMaybe = makeSideButton(SIDE_BTN_MOVE_TO_PROXY, Color.parseColor("#9C6ADE"));
+        btnMaybe.setContentDescription(SIDE_BTN_MOVE_TO_PROXY_DESC);
         btnMaybe.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.MAYBE_PROXY));
         sideButtons[TAB_OVERVIEW] = btnMaybe;
         sideColumn.addView(btnMaybe, sideBtnLp());
 
-        Button btnNever = makeSideButton("→ 不可能代理", Color.parseColor("#B26A00"));
+        Button btnNever = makeSideButton(SIDE_BTN_MOVE_TO_NO_PROXY, Color.parseColor("#B26A00"));
+        btnNever.setContentDescription(SIDE_BTN_MOVE_TO_NO_PROXY_DESC);
         btnNever.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.NEVER_PROXY));
         sideColumn.addView(btnNever, sideBtnLp());
 
@@ -498,7 +601,8 @@ public class AppClassificationActivity extends Activity
         sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
         sideButtonColumns[tabIndex] = sideColumn;
 
-        Button btnBack = makeSideButton("→ 总览", Color.parseColor("#757575"));
+        Button btnBack = makeSideButton(SIDE_BTN_MOVE_TO_OVERVIEW, Color.parseColor("#757575"));
+        btnBack.setContentDescription(SIDE_BTN_MOVE_TO_OVERVIEW_DESC);
         btnBack.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.UNCLASSIFIED));
         sideButtons[tabIndex] = btnBack;
         sideColumn.addView(btnBack, sideBtnLp());
@@ -756,7 +860,7 @@ public class AppClassificationActivity extends Activity
     /** 更新某个栏的右侧分流按钮启用/禁用状态与背景色。 */
     private void updateSideButtonState(int tabIndex, boolean enabled) {
         if (tabIndex == TAB_OVERVIEW && overviewSideButtons.length > 0) {
-            // 总览栏有两个侧边按钮（→ 可能代理 / → 不可能代理），需同时更新
+            // 总览栏有两个侧边按钮（→ 代理 / → 不代理），需同时更新
             for (Button b : overviewSideButtons) {
                 applySideButtonStyle(b, enabled);
             }

@@ -135,22 +135,20 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	)
 	mainTab := mainTabContainer
 
-	// 构建「代理设置」tab（仅 Android）：打开原生四栏界面
+	// 构建「代理设置」tab（仅 Android）：点击 Tab 头即直接打开原生四栏界面。
+	// 实现方式：利用 AppTabs.OnSelected 回调——用户点击「代理设置」Tab 头时，
+	// 立即调用 service.OpenAppClassification() 通过 JNI 拉起原生
+	// AppClassificationActivity（代理设置界面），同时把 Tab 切回上一个
+	// Tab，保证 Tab 切换状态正确、不残留中间页、不重复创建实例。
+	// 原生界面（AppClassificationActivity）自带返回按钮与系统返回键处理，
+	// 返回后回到本设置对话框，Tab 状态保持不变。
 	var proxyTab fyne.CanvasObject
 	if runtime.GOOS == "android" {
-		appClassBtn := widget.NewButton("代理设置", func() {
-			go func() {
-				if err := service.OpenAppClassification(); err != nil {
-					log.Printf("[Settings] OpenAppClassification failed: %v", err)
-					fyne.Do(func() {
-						dialog.ShowError(fmt.Errorf("打开应用代理设置失败: %v", err), w)
-					})
-				}
-			}()
-		})
+		// 占位内容：正常情况下用户看不到（OnSelected 会立即切走），
+		// 仅作为 Tab 内容的兜底展示，避免白屏闪烁。
 		proxyTab = container.NewVBox(
 			widget.NewLabelWithStyle("应用代理设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			appClassBtn,
+			widget.NewLabel("正在打开代理设置…"),
 		)
 	}
 
@@ -897,9 +895,45 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		container.NewTabItem("出站设置", outboundTab),
 		container.NewTabItem("路由设置", container.NewVScroll(routingTab)),
 	)
-	// Android：添加「代理设置」tab
+	// Android：添加「代理设置」tab。
+	// 点击 Tab 头即直接打开原生代理设置界面（AppClassificationActivity）：
+	// 通过 OnSelected 回调在 Tab 被选中时立即拉起原生界面，并把 Tab
+	// 切回上一个 Tab（避免中间页残留、Tab 状态错乱）。
+	// 防重复：proxyOpening 标志保证 JNI 调用期间重复点击不会重复创建实例。
+	var proxyTabItem *container.TabItem
 	if runtime.GOOS == "android" && proxyTab != nil {
-		tabs.Append(container.NewTabItem("代理设置", proxyTab))
+		proxyTabItem = container.NewTabItem("代理设置", proxyTab)
+		tabs.Append(proxyTabItem)
+
+		var proxyOpening bool
+		var lastSelectedIndex int
+		tabs.OnSelected = func(item *container.TabItem) {
+			if item != proxyTabItem {
+				lastSelectedIndex = tabs.SelectedIndex()
+				return
+			}
+			// 点击「代理设置」Tab：立即打开原生代理设置界面。
+			if proxyOpening {
+				// 已在打开过程中：忽略重复点击，避免重复创建实例。
+				return
+			}
+			proxyOpening = true
+			// 先把 Tab 切回上一个 Tab，保证 Tab 切换状态正确、
+			// 不残留"代理设置"中间页（SelectIndex 不会递归触发 OnSelected，
+			// 因为 selectIndex 内部直接 set + Refresh，回调只在用户点击时触发）。
+			if lastSelectedIndex >= 0 && lastSelectedIndex < len(tabs.Items) {
+				tabs.SelectIndex(lastSelectedIndex)
+			}
+			go func() {
+				defer func() { proxyOpening = false }()
+				if err := service.OpenAppClassification(); err != nil {
+					log.Printf("[Settings] OpenAppClassification failed: %v", err)
+					fyne.Do(func() {
+						dialog.ShowError(fmt.Errorf("打开应用代理设置失败: %v", err), w)
+					})
+				}
+			}()
+		}
 	}
 
 	var lastCheckedConfigHash string

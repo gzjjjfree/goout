@@ -172,7 +172,12 @@ boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
 - **状态保留**：四栏内容 View 常驻内容容器（仅切换可见性），因此搜索词、列表数据、
   滚动位置在切换后自然保留，无需额外缓存。
 - **计数徽标**：每个标签右侧显示该栏应用数（`updateTabBadge()`），为 0 时隐藏。
-- **底部操作栏**：总览栏显示分流按钮（→可能代理 / →不可能代理），分类栏显示「← 移回总览」。
+- **底部操作栏**：总览栏显示分流按钮（→ 代理 / → 不代理），分类栏显示「→ 总览」。
+  按钮文案通过 `AppClassificationActivity` 类顶部的 `SIDE_BTN_*` 字符串常量统一维护
+  （本项目无 res/values/strings.xml 资源编译流程，见 §9 已知限制）。
+- **顶部工具栏**：返回箭头（←）+ 标题「应用代理分类」。点击返回箭头或系统返回键/
+  手势返回均只出栈一层（`finish()`），回到启动本界面的 Go/Fyne 侧界面；
+  所有分类/勾选操作即时持久化，返回前无需保存确认。
 
 ### 4.3 懒加载与性能
 
@@ -292,13 +297,18 @@ service.SetProxyApps(proxyApps)
 | 用例 | 步骤 | 预期 |
 |---|---|---|
 | 四栏切换 | 点击各 Tab | 仅当前栏可见，其他栏隐藏 |
-| 总览分流 | 勾选应用 → 点「可能代理」 | 应用从总览移出，出现在第二栏 |
+| 总览分流 | 勾选应用 → 点「→ 代理」 | 应用从总览移出，出现在第二栏 |
+| 总览分流（不代理） | 勾选应用 → 点「→ 不代理」 | 应用从总览移出，出现在第三栏 |
 | 勾选进白名单 | 第二栏勾选应用 | 应用背景变绿，白名单计数 +1 |
 | 移回总览 | 第三栏长按 → 「移回总览」 | 应用回到总览栏，勾选状态清除 |
 | 搜索过滤 | 输入包名关键字 | 仅显示匹配应用，计数徽标更新 |
 | 空状态 | 搜索无结果 | 显示"无匹配应用"提示 |
 | 撤销 | 分流后点 Snackbar Undo | 应用回到原分类 |
 | 系统应用默认未勾选 | 打开第四栏 | 全部系统应用未勾选 |
+| 返回箭头 | 点击顶部工具栏「←」 | 只出栈一层，回到 Go/Fyne 设置界面，不退出应用 |
+| 系统返回键 | 按返回键 / 手势返回 | 同上，只出栈一层；软键盘展开时第一次返回先收起键盘 |
+| 按钮文案 | 打开总览栏 | 右侧固定按钮显示「→ 代理」「→ 不代理」，无截断/换行 |
+| 无障碍 | TalkBack 聚焦按钮 | 朗读「分流到可能代理」/「分流到不可能代理」 |
 
 ### 7.3 集成测试（手动验证清单）
 
@@ -320,7 +330,7 @@ service.SetProxyApps(proxyApps)
 | `android/app/src/main/java/com/gzjjjfree/goout/AppClassificationActivity.java` | 四栏标签 UI（仿 Fyne AppTabs，纯原生 View） |
 | `android/app/src/main/java/com/gzjjjfree/goout/GoOutVpnService.java` | 新增 `getProxyAppsJson` / `openAppClassification` JNI 桥接 |
 | `service/vpn_android.go` | 新增 `androidGetProxyAppsJson` / `androidOpenAppClassification` C 桥接 + Go 封装 |
-| `ui/dashboard_settings.go` | 新增「应用代理设置」按钮 + 白名单优先级逻辑 |
+| `ui/dashboard_settings.go` | 「代理设置」Tab（点击 Tab 头直接拉起原生四栏界面）+ 白名单优先级逻辑 |
 | `.github/workflows/release.yml` | CI 编译新增 Java 文件并注入 dex |
 | `android/app/src/test/java/.../AppClassificationStoreTest.java` | 单元测试（参考） |
 | `android/app/src/test/java/.../AppClassificationViewModelTest.java` | ViewModel 测试（参考） |
@@ -334,3 +344,9 @@ service.SetProxyApps(proxyApps)
    后续可通过 `VpnService.revokeInterface()` + 重新 `establish()` 实现热重载（需验证 Android 版本兼容性）。
 4. **多用户/工作资料**：当前按包名去重，未区分用户 profile。后续可扩展为按 userId 分组显示。
 5. **QUERY_ALL_PACKAGES 权限**：Google Play 上架需声明权限理由；侧载分发无此限制。
+6. **无字符串资源流程**：界面文案（含「→ 代理」「→ 不代理」等按钮文案）以 Java 常量
+   集中维护在 `AppClassificationActivity` 类顶部（`SIDE_BTN_*` / `BACK_BUTTON_DESC`），
+   因为 CI 仅 javac + d8 注入单个 classes.dex，没有 res/values/strings.xml 编译流程，
+   也无法引入 AndroidX。若未来迁移到标准 Gradle 工程，应把这些常量迁移到
+   `res/values/strings.xml`（默认中文）与 `res/values-en/strings.xml`（英文翻译），
+   并改用 `getString()` 读取，即可获得多语言能力。
