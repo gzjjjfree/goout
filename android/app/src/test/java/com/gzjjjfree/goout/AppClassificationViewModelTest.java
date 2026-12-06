@@ -22,9 +22,9 @@ import java.util.List;
  *
  * <p>覆盖四栏不变量：
  * <ul>
- *   <li>总览栏 = 全部非系统应用 − 已归类应用</li>
- *   <li>系统应用永远不出现在总览栏</li>
- *   <li>分类互斥：应用移入某栏后从其他栏消失</li>
+ *   <li>总览栏 = 全部应用（含系统应用与已归类应用）；总览不过滤任何应用</li>
+ *   <li>系统应用初始默认归入「系统应用」栏（第四栏）</li>
+ *   <li>分类互斥：应用移入某分类后 category 字段被覆盖（单值互斥）</li>
  *   <li>白名单 = 二/三/四栏勾选并集</li>
  * </ul>
  *
@@ -76,7 +76,9 @@ public class AppClassificationViewModelTest {
     }
 
     /**
-     * 验证分类互斥：应用从总览移入第二栏后，不再出现在总览栏。
+     * 验证分类互斥：应用移入某分类后，category 字段被覆盖（单值互斥）。
+     * 注意：总览栏显示全部应用（含已归类应用），分类仅决定应用归属哪个分类栏，
+     * 不影响总览栏的显示。
      * （通过 Store 状态变更模拟 ViewModel.assignToCategory 的效果）
      */
     @Test
@@ -123,6 +125,47 @@ public class AppClassificationViewModelTest {
 
         assertEquals(AppClassificationStore.Category.MAYBE_PROXY, store.getRecord("com.b1").category);
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, store.getRecord("com.b2").category);
+    }
+
+    /**
+     * 缺陷回归：已勾选应用被移动到其它分类栏后，白名单状态必须保留。
+     * 模拟 ViewModel.assignToCategory（批量移动）的完整链路：
+     * 勾选 → 批量移入其它分类 → checked 保留 → 白名单仍包含该应用。
+     */
+    @Test
+    public void testCheckedStatePreservedAfterMoveToOtherCategory() {
+        String pkg = "com.move.app";
+        store.setCategory(pkg, AppClassificationStore.Category.MAYBE_PROXY);
+        store.setChecked(pkg, true);
+        assertTrue(store.computeWhitelist().contains(pkg));
+
+        // 模拟"移动到其它栏"：批量移入 NEVER_PROXY
+        java.util.Map<String, AppClassificationStore.Category> assignments = new java.util.HashMap<>();
+        assignments.put(pkg, AppClassificationStore.Category.NEVER_PROXY);
+        store.setCategoryBatch(assignments);
+
+        AppClassificationStore.AppRecord rec = store.getRecord(pkg);
+        assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
+        assertTrue("移动分类后 checked 必须保留（白名单持久化缺陷修复）", rec.checked);
+        assertTrue("移动分类后应用必须仍在白名单中", store.computeWhitelist().contains(pkg));
+    }
+
+    /**
+     * 缺陷回归：勾选状态在多次栏间移动后依然保留（白名单长期生效）。
+     */
+    @Test
+    public void testCheckedStateSurvivesMultipleMoves() {
+        String pkg = "com.multi.move";
+        store.setCategory(pkg, AppClassificationStore.Category.MAYBE_PROXY);
+        store.setChecked(pkg, true);
+
+        store.setCategory(pkg, AppClassificationStore.Category.NEVER_PROXY);
+        assertTrue(store.getRecord(pkg).checked);
+
+        store.setCategory(pkg, AppClassificationStore.Category.SYSTEM);
+        assertTrue(store.getRecord(pkg).checked);
+
+        assertTrue(store.computeWhitelist().contains(pkg));
     }
 
     private static void assertFalse(boolean condition) {

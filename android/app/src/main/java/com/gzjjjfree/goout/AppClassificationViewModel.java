@@ -31,14 +31,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       数百条应用的过滤/排序在内存中完成（O(n log n)，无 IO）。</li>
  * </ul>
  *
- * <p>四栏不变量（由 {@link #computeState()} 强制保证）：
+ * <p>四栏不变量（由 {@link #buildState()} 强制保证）：
  * <pre>
- *   总览栏 = 全部非系统应用集合 − 已在第二/三/四栏归类的应用集合
+ *   总览栏 = 全部应用集合（含系统应用与已归类应用；不过滤任何应用）
  *   第二栏 = category == MAYBE_PROXY 的应用
  *   第三栏 = category == NEVER_PROXY 的应用
- *   第四栏 = 全部系统应用（无论是否已勾选）
+ *   第四栏 = category == SYSTEM 的应用（系统应用初始默认归入此栏）
  *   白名单 = 二/三/四栏中 checked == true 的包名并集
  * </pre>
+ *
+ * <p>注意：总览栏不过滤系统应用——所有应用（含系统应用）都显示在总览栏中。
+ * 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
  */
 public final class AppClassificationViewModel {
 
@@ -84,13 +87,13 @@ public final class AppClassificationViewModel {
 
     /** 四栏 UI 状态快照。 */
     public static final class UiState {
-        /** 第一栏：总览（未分类的非系统应用）。 */
+        /** 第一栏：总览（全部应用，含系统应用；不过滤系统应用）。 */
         public final List<AppItem> overview;
         /** 第二栏：可能会进入代理。 */
         public final List<AppItem> maybeProxy;
         /** 第三栏：不可能进入代理。 */
         public final List<AppItem> neverProxy;
-        /** 第四栏：系统应用。 */
+        /** 第四栏：系统应用（系统应用初始默认归入此栏）。 */
         public final List<AppItem> systemApps;
         /** 最终白名单（二/三/四栏勾选并集），已排序。 */
         public final List<String> whitelist;
@@ -221,12 +224,12 @@ public final class AppClassificationViewModel {
                     info2.firstInstallTime, info2.lastUpdateTime,
                     rec.checked, rec.firstSeen);
 
+            // 总览栏显示全部应用（含系统应用），不过滤系统应用。
+            // 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
+            overview.add(item);
+
             switch (rec.category) {
                 case UNCLASSIFIED:
-                    // 不变量：系统应用永远不出现在总览栏
-                    if (!info2.system) {
-                        overview.add(item);
-                    }
                     break;
                 case MAYBE_PROXY:
                     maybeProxy.add(item);
@@ -241,7 +244,9 @@ public final class AppClassificationViewModel {
         }
 
         // 兜底：扫描缓存中存在但存储中无记录的应用（理论上 syncAfterScan 已登记，
-        // 此处防御存储损坏/竞态）——系统应用归第四栏，普通应用归总览栏。
+        // 此处防御存储损坏/竞态）——全部进总览栏；系统应用同时归第四栏。
+        // 注意：总览栏显示全部应用（含系统应用），不过滤系统应用。
+        // 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
         for (Map.Entry<String, AppScanner.AppEntry> e : info.entrySet()) {
             if (records.containsKey(e.getKey())) {
                 continue;
@@ -251,10 +256,9 @@ public final class AppClassificationViewModel {
                     info2.packageName, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
                     false, System.currentTimeMillis());
+            overview.add(item);
             if (info2.system) {
                 systemApps.add(item);
-            } else {
-                overview.add(item);
             }
         }
 
@@ -313,7 +317,13 @@ public final class AppClassificationViewModel {
     // 用户操作（UI 事件入口）
     // ------------------------------------------------------------------
 
-    /** 把应用从总览栏移入指定分类栏（分流操作）。 */
+    /**
+     * 把应用从总览栏移入指定分类栏（分流操作）。
+     *
+     * <p>白名单持久化语义：应用被移动到其它分类栏时，其 checked（白名单）状态
+     * 由 {@link AppClassificationStore#setCategoryBatch} 保留——只有显式取消勾选
+     * 或移回总览（UNCLASSIFIED）才会清除。本方法不做任何额外的勾选清除。
+     */
     public void assignToCategory(List<String> packageNames, AppClassificationStore.Category category) {
         if (packageNames == null || packageNames.isEmpty() || category == null) {
             return;

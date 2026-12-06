@@ -49,16 +49,17 @@ import java.util.Set;
  *
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
- *   <li><b>总览</b>：所有尚未归类的普通应用（系统应用不在此栏）。核心职责是分流：
- *       用户勾选后通过列表框内悬浮的按钮（→ 代理 / → 不代理）把应用分配到
- *       第二栏或第三栏；分配后从本栏移出。分类栏列表框内另有悬浮的「→ 总览」按钮可移回。</li>
+ *   <li><b>总览</b>：显示全部应用（含系统应用，不过滤系统应用；含已归类应用）。
+ *       核心职责是分流：用户勾选后通过列表框内悬浮的按钮（→ 代理 / → 不代理）把应用分配到
+ *       第二栏或第三栏。分类栏列表框内另有悬浮的「→ 总览」按钮可移回。</li>
  *   <li><b>可能会进入代理</b>：勾选机制，勾选即进入代理白名单。</li>
  *   <li><b>不可能进入代理</b>：勾选机制。⚠ 语义澄清：本栏名称表达的是"用户判断该应用
  *       不需要/不应该走代理"，但勾选行为与第二栏一致——<b>勾选即进入白名单</b>。
  *       也就是说"勾选"表示"确认放行"，未勾选表示"拦截/不处理"。
  *       更贴切的命名建议：「已确认不走代理（勾选=放行）」或「代理排除清单」。
  *       界面顶部有说明文案避免误解。</li>
- *   <li><b>系统应用</b>：固定归入，默认全部未勾选、不参与代理，用户可按需勾选放行。</li>
+ *   <li><b>系统应用</b>：系统应用初始默认归入此栏，默认全部未勾选、不参与代理，
+ *       用户可按需勾选放行。</li>
  * </ol>
  *
  * <p>白名单语义（统一）：最终生效的代理白名单 = 第二、三、四栏中所有被勾选应用包名的并集。
@@ -67,7 +68,7 @@ import java.util.Set;
  * <p>状态同步机制：所有分类/勾选操作都通过 {@link AppClassificationViewModel} 修改
  * {@link AppClassificationStore}（持久化），随后 ViewModel 重算四栏快照并通过
  * {@link AppClassificationViewModel.Listener} 回调本 Activity 刷新全部四栏，
- * 保证"总览栏 = 全部非系统应用 − 已归类应用"的不变量始终成立。
+ * 保证"总览栏 = 全部应用（含系统应用与已归类应用）"的不变量始终成立。
  *
  * <p>交互覆盖：多选与批量分类、全选/反选、长按快捷菜单（移回总览/移入分类）、
  * 顶部搜索框、各栏计数徽标、空状态提示、Snackbar 式撤销（Toast + Undo 按钮）、
@@ -511,7 +512,7 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
+        hint.setText("总览显示全部应用（含系统应用）。勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
@@ -536,7 +537,7 @@ public class AppClassificationActivity extends Activity
         listViews[TAB_OVERVIEW] = listView;
         listContainer.addView(listView, matchParent());
 
-        emptyStates[TAB_OVERVIEW] = buildEmptyState("暂无未分类应用", "所有普通应用都已完成归类");
+        emptyStates[TAB_OVERVIEW] = buildEmptyState("暂无应用", "未检测到已安装应用");
         listContainer.addView(emptyStates[TAB_OVERVIEW], matchParent());
 
         contentFrame.addView(listContainer, matchParent());
@@ -1277,6 +1278,17 @@ public class AppClassificationActivity extends Activity
         updateSelectionUi();
     }
 
+    /**
+     * 移动选中应用到目标分类（总览栏分流按钮 / 分类栏「→ 总览」按钮）。
+     *
+     * <p>白名单持久化语义：
+     * <ul>
+     *   <li>移入其它分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）：checked 状态保留，
+     *       白名单不丢失（由 Store.setCategoryBatch 保证）。</li>
+     *   <li>移回总览（UNCLASSIFIED）：checked 被清除（白名单移除），但撤销操作
+     *       必须同时恢复旧分类与旧 checked 状态，否则撤销后白名单无法还原。</li>
+     * </ul>
+     */
     private void onMoveSelection(AppClassificationStore.Category category) {
         if (category == AppClassificationStore.Category.UNCLASSIFIED
                 && currentTab != TAB_OVERVIEW) {
@@ -1301,12 +1313,14 @@ public class AppClassificationActivity extends Activity
         }
         List<String> pkgs = new ArrayList<>(sel);
 
-        // 记录移动前每个应用的分类，用于撤销
+        // 记录移动前每个应用的分类与勾选状态，用于撤销（撤销时必须完整还原白名单）
         final Map<String, AppClassificationStore.Category> oldCategories = new HashMap<>();
+        final Map<String, Boolean> oldChecked = new HashMap<>();
         AppClassificationStore store = AppClassificationStore.getInstance(this);
         for (String pkg : pkgs) {
             AppClassificationStore.AppRecord rec = store.getRecord(pkg);
             oldCategories.put(pkg, rec != null ? rec.category : AppClassificationStore.Category.UNCLASSIFIED);
+            oldChecked.put(pkg, rec != null && rec.checked);
         }
 
         viewModel.assignToCategory(pkgs, category);
@@ -1315,7 +1329,9 @@ public class AppClassificationActivity extends Activity
 
         final List<String> movedPkgs = pkgs;
         showSnackbar("已移动 " + pkgs.size() + " 个应用", () -> {
-            // 撤销：把每个应用恢复到它移动前的分类（按旧分类分组恢复）
+            // 撤销：把每个应用恢复到它移动前的分类，并还原移动前的勾选状态。
+            // 注意：移回总览会清除 checked（Store 语义），因此撤销移回总览时
+            // 必须显式恢复 checked，否则白名单状态在撤销后丢失。
             Map<AppClassificationStore.Category, List<String>> byOldCategory = new HashMap<>();
             for (String pkg : movedPkgs) {
                 AppClassificationStore.Category old = oldCategories.get(pkg);
@@ -1327,22 +1343,37 @@ public class AppClassificationActivity extends Activity
             for (Map.Entry<AppClassificationStore.Category, List<String>> e : byOldCategory.entrySet()) {
                 viewModel.assignToCategory(e.getValue(), e.getKey());
             }
+            // 还原勾选状态（assignToCategory 移回 UNCLASSIFIED 时会清除 checked，
+            // 这里按移动前快照恢复；移入其它分类时 checked 本就保留，恢复为幂等操作）
+            Map<String, Boolean> restoreChecks = new HashMap<>();
+            for (String pkg : movedPkgs) {
+                Boolean wasChecked = oldChecked.get(pkg);
+                if (wasChecked != null && wasChecked) {
+                    restoreChecks.put(pkg, true);
+                }
+            }
+            if (!restoreChecks.isEmpty()) {
+                viewModel.setCheckedBatch(new ArrayList<>(restoreChecks.keySet()), true);
+            }
         });
     }
 
     /**
      * 把指定应用移回总览栏（分类栏「→ 总览」按钮使用）。
-     * 与 onMoveSelection 的撤销逻辑一致：记录旧分类，Snackbar 可撤销。
+     * 移回总览会清除勾选（白名单移除），但 Snackbar 撤销必须同时恢复旧分类与
+     * 旧勾选状态，保证白名单状态可完整还原。
      */
     private void movePackagesToOverview(List<String> pkgs) {
         if (pkgs == null || pkgs.isEmpty()) {
             return;
         }
         final Map<String, AppClassificationStore.Category> oldCategories = new HashMap<>();
+        final Map<String, Boolean> oldChecked = new HashMap<>();
         AppClassificationStore store = AppClassificationStore.getInstance(this);
         for (String pkg : pkgs) {
             AppClassificationStore.AppRecord rec = store.getRecord(pkg);
             oldCategories.put(pkg, rec != null ? rec.category : AppClassificationStore.Category.UNCLASSIFIED);
+            oldChecked.put(pkg, rec != null && rec.checked);
         }
 
         viewModel.moveToOverview(pkgs);
@@ -1351,6 +1382,7 @@ public class AppClassificationActivity extends Activity
 
         final List<String> movedPkgs = pkgs;
         showSnackbar("已移回总览 " + pkgs.size() + " 个应用", () -> {
+            // 撤销：恢复旧分类 + 旧勾选状态（移回总览清除了 checked，必须显式还原）
             Map<AppClassificationStore.Category, List<String>> byOldCategory = new HashMap<>();
             for (String pkg : movedPkgs) {
                 AppClassificationStore.Category old = oldCategories.get(pkg);
@@ -1361,6 +1393,16 @@ public class AppClassificationActivity extends Activity
             }
             for (Map.Entry<AppClassificationStore.Category, List<String>> e : byOldCategory.entrySet()) {
                 viewModel.assignToCategory(e.getValue(), e.getKey());
+            }
+            Map<String, Boolean> restoreChecks = new HashMap<>();
+            for (String pkg : movedPkgs) {
+                Boolean wasChecked = oldChecked.get(pkg);
+                if (wasChecked != null && wasChecked) {
+                    restoreChecks.put(pkg, true);
+                }
+            }
+            if (!restoreChecks.isEmpty()) {
+                viewModel.setCheckedBatch(new ArrayList<>(restoreChecks.keySet()), true);
             }
         });
     }

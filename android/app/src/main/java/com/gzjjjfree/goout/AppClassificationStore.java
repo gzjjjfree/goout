@@ -38,6 +38,7 @@ import java.util.Set;
  *       中所有 checked=true 的应用包名的并集。UNCLASSIFIED 的应用永远不进白名单。</li>
  *   <li>分类互斥：一个应用同一时刻只能属于一个分类（category 字段单值），
  *       从分类栏"移回总览"即把 category 置为 UNCLASSIFIED 并清除 checked。</li>
+ *   <li>系统应用初始默认归入 SYSTEM 栏（第四栏），但总览栏仍显示全部应用（含系统应用）。</li>
  *   <li>卸载清理：{@link #pruneMissingApps(Set)} 在每次扫描后调用，删除已卸载应用的残留记录。</li>
  *   <li>使用 SharedPreferences 而非 Room：本应用数据量小（数百条），
  *       无需 SQL 查询能力，SharedPreferences 更轻量且无额外依赖
@@ -48,13 +49,13 @@ public final class AppClassificationStore {
 
     /** 分类枚举。与 UI 四栏一一对应。 */
     public enum Category {
-        /** 总览栏：未分类的普通应用（系统应用不在此栏）。 */
+        /** 总览栏：未分类的应用（总览栏显示全部应用，含系统应用；此分类仅表示"未归类"）。 */
         UNCLASSIFIED("UNCLASSIFIED"),
         /** 第二栏：可能会进入代理（用户判断可能走代理的应用）。 */
         MAYBE_PROXY("MAYBE_PROXY"),
         /** 第三栏：不可能进入代理（用户判断不走代理的应用；勾选仍进白名单，见类注释）。 */
         NEVER_PROXY("NEVER_PROXY"),
-        /** 第四栏：系统应用（固定归入，默认未勾选）。 */
+        /** 第四栏：系统应用（初始默认归入此栏，默认未勾选）。 */
         SYSTEM("SYSTEM");
 
         private final String value;
@@ -207,6 +208,10 @@ public final class AppClassificationStore {
     /**
      * 设置应用的分类。分类互斥：设置新分类会覆盖旧分类。
      * 移回总览（UNCLASSIFIED）时自动清除 checked 状态。
+     *
+     * <p>白名单持久化语义：在分类栏之间移动（如 MAYBE_PROXY → NEVER_PROXY）时，
+     * checked 状态必须保留——白名单是长期生效的配置，只有用户显式取消勾选
+     * （{@link #setChecked(String, boolean)} 传 false）或移回总览时才应被移除。
      */
     public void setCategory(String packageName, Category category) {
         if (packageName == null || category == null) {
@@ -225,6 +230,8 @@ public final class AppClassificationStore {
                     // 移回总览：清除勾选，确保不会残留在白名单中
                     r.checked = false;
                 }
+                // 注意：移入其它分类栏（非 UNCLASSIFIED）时不清除 checked，
+                // 保留白名单状态（修复：已勾选应用被移动后白名单丢失的缺陷）。
             }
             cache.put(packageName, r);
             persistLocked();
@@ -277,6 +284,9 @@ public final class AppClassificationStore {
      * 批量把应用移入指定分类（总览栏分流操作）。
      * 移入非 UNCLASSIFIED 分类时保留原 checked 状态（若原本未勾选则保持未勾选）；
      * 移回 UNCLASSIFIED 时清除 checked。
+     *
+     * <p>白名单持久化语义：分类栏之间移动（如 MAYBE_PROXY → SYSTEM）时 checked 必须保留，
+     * 与 {@link #setCategory(String, Category)} 的单条语义保持一致。
      */
     public void setCategoryBatch(Map<String, Category> assignments) {
         if (assignments == null || assignments.isEmpty()) {
@@ -339,7 +349,9 @@ public final class AppClassificationStore {
                 }
                 AppRecord r = cache.get(pkg);
                 if (r == null) {
-                    // 系统应用默认归入 SYSTEM 栏（未勾选）；普通应用归入 UNCLASSIFIED（总览栏）
+                    // 系统应用初始默认归入 SYSTEM 栏（第四栏，未勾选）；
+                    // 普通应用归入 UNCLASSIFIED。注意：总览栏显示全部应用（含系统应用），
+                    // 此分类仅决定应用初始归属哪一栏，不影响总览栏的显示。
                     Category initial = (systemPackages != null && systemPackages.contains(pkg))
                             ? Category.SYSTEM : Category.UNCLASSIFIED;
                     cache.put(pkg, new AppRecord(initial, false, now, now));

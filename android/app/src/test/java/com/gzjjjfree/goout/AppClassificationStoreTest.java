@@ -218,4 +218,72 @@ public class AppClassificationStoreTest {
         store.removeApp("com.del");
         assertNull(store.getRecord("com.del"));
     }
+
+    // ------------------------------------------------------------------
+    // 白名单持久化缺陷修复的回归测试
+    // ------------------------------------------------------------------
+
+    @Test
+    public void testCheckedStatePreservedWhenMovingBetweenCategories() {
+        // 缺陷回归：已勾选应用被移动到其它分类栏后，白名单状态必须保留
+        store.setCategory("com.move", AppClassificationStore.Category.MAYBE_PROXY);
+        store.setChecked("com.move", true);
+        assertTrue(store.computeWhitelist().contains("com.move"));
+
+        // 移动到另一分类栏（MAYBE_PROXY → NEVER_PROXY）
+        store.setCategory("com.move", AppClassificationStore.Category.NEVER_PROXY);
+
+        AppClassificationStore.AppRecord rec = store.getRecord("com.move");
+        assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
+        assertTrue("移动分类后 checked 必须保留（白名单持久化）", rec.checked);
+        assertTrue("移动分类后应用必须仍在白名单中", store.computeWhitelist().contains("com.move"));
+    }
+
+    @Test
+    public void testCheckedStatePreservedAcrossBatchMove() {
+        // 缺陷回归：批量移动（总览分流/栏间移动）时 checked 状态必须保留
+        store.setCategory("com.b1", AppClassificationStore.Category.MAYBE_PROXY);
+        store.setChecked("com.b1", true);
+        store.setCategory("com.b2", AppClassificationStore.Category.SYSTEM);
+        store.setChecked("com.b2", true);
+
+        Map<String, AppClassificationStore.Category> assignments = new java.util.HashMap<>();
+        assignments.put("com.b1", AppClassificationStore.Category.NEVER_PROXY);
+        assignments.put("com.b2", AppClassificationStore.Category.MAYBE_PROXY);
+        store.setCategoryBatch(assignments);
+
+        assertTrue(store.getRecord("com.b1").checked);
+        assertTrue(store.getRecord("com.b2").checked);
+        Set<String> whitelist = store.computeWhitelist();
+        assertTrue(whitelist.contains("com.b1"));
+        assertTrue(whitelist.contains("com.b2"));
+    }
+
+    @Test
+    public void testCheckedStatePreservedAfterScanResync() {
+        // 缺陷回归：扫描重同步（syncAfterScan）不得清除已勾选应用的白名单状态
+        store.setCategory("com.scan", AppClassificationStore.Category.MAYBE_PROXY);
+        store.setChecked("com.scan", true);
+
+        Set<String> installed = new HashSet<>(Arrays.asList("com.scan"));
+        Set<String> systemPkgs = new HashSet<>();
+        store.syncAfterScan(installed, systemPkgs);
+
+        AppClassificationStore.AppRecord rec = store.getRecord("com.scan");
+        assertNotNull(rec);
+        assertEquals(AppClassificationStore.Category.MAYBE_PROXY, rec.category);
+        assertTrue("扫描重同步后 checked 必须保留", rec.checked);
+        assertTrue(store.computeWhitelist().contains("com.scan"));
+    }
+
+    @Test
+    public void testUncheckedStateNotForcedByMove() {
+        // 反向验证：未勾选应用移动分类后仍保持未勾选（移动不应改变勾选状态）
+        store.setCategory("com.unchecked", AppClassificationStore.Category.MAYBE_PROXY);
+        // 不勾选
+        store.setCategory("com.unchecked", AppClassificationStore.Category.NEVER_PROXY);
+
+        assertFalse(store.getRecord("com.unchecked").checked);
+        assertFalse(store.computeWhitelist().contains("com.unchecked"));
+    }
 }
