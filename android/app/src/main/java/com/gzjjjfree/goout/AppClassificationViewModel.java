@@ -365,6 +365,22 @@ public final class AppClassificationViewModel {
         }
     }
 
+    /**
+     * 切换单个应用的选中状态（总览栏多选用）。
+     * 直接操作内部 selection 集合（区别于 getSelection() 返回的防御性副本），
+     * 修改后由 UI 层调用 updateSelectionUi()/notifyDataSetChanged() 刷新视觉。
+     */
+    public void toggleSelection(String packageName) {
+        if (packageName == null) {
+            return;
+        }
+        synchronized (selection) {
+            if (!selection.remove(packageName)) {
+                selection.add(packageName);
+            }
+        }
+    }
+
     public Set<String> getSelection() {
         return new HashSet<>(selection);
     }

@@ -89,36 +89,36 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	// 代理 APP 包名列表（仅 Android 支持按 APP 代理，白名单模式）
 	// 注意：GoOut 自身应用永远不进 VPN（避免 VPN 流量循环），因此不在 UI 中显示，
 	// 也不会出现在代理列表中。
-	var appCheckMap map[string]*widget.Check // package -> check widget
+	// 代理设置现在通过四栏界面（AppClassificationActivity）管理，
+	// 白名单持久化在 Java 侧的 AppClassificationStore 中。
 	var mainTabContainer *fyne.Container
 
-	// 获取当前代理列表（统一接口）
+	// 获取当前代理列表（从 Java 侧持久化存储读取）
 	getProxyApps := func() []string {
-		if runtime.GOOS != "android" || appCheckMap == nil {
+		if runtime.GOOS != "android" {
+			return []string{}
+		}
+		// 从 Java 侧读取持久化的白名单
+		persistedJson, err := service.GetProxyAppsJson()
+		if err != nil || persistedJson == "" || persistedJson == "[]" {
 			return []string{}
 		}
 		var result []string
-		for pkg, chk := range appCheckMap {
-			if chk.Checked {
-				result = append(result, pkg)
-			}
+		if jsonErr := json.Unmarshal([]byte(persistedJson), &result); jsonErr != nil {
+			log.Printf("[Settings] Failed to parse persisted proxy apps: %v", jsonErr)
+			return []string{}
 		}
 		return result
 	}
 
-	// 设置代理列表（统一接口）
+	// 设置代理列表（同步到 Java 侧持久化存储）
 	setProxyApps := func(apps []string) {
-		if runtime.GOOS != "android" || appCheckMap == nil {
+		if runtime.GOOS != "android" {
 			return
 		}
-		// 更新复选框状态（自身包名即使出现在旧配置中也忽略）
-		for _, pkg := range apps {
-			if pkg == "com.gzjjjfree.goout" {
-				continue
-			}
-			if chk, ok := appCheckMap[pkg]; ok {
-				chk.SetChecked(true)
-			}
+		// 同步到 Java 侧
+		if err := service.SetProxyApps(apps); err != nil {
+			log.Printf("[Settings] SetProxyApps warning: %v", err)
 		}
 	}
 
@@ -128,120 +128,17 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		},
 	}
 
-	// 构建代理 APP 区域
-	var proxyScroll *container.Scroll
-	var showSystemAppsCheck *widget.Check
-	var allApps []service.InstalledApp
-	var appItemMap map[string]fyne.CanvasObject // package -> itemBox (Check + Label)
+	// 构建主设置 tab
+	mainTabContainer = container.NewVBox(
+		widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		mainForm,
+	)
+	mainTab := mainTabContainer
+
+	// 构建「代理设置」tab（仅 Android）：打开原生四栏界面
+	var proxyTab fyne.CanvasObject
 	if runtime.GOOS == "android" {
-		// Android：加载已安装应用列表
-		proxyScroll = container.NewVScroll(container.NewVBox(
-			widget.NewLabel("正在加载已安装应用列表..."),
-		))
-		// 设置滚动容器仅垂直滚动：未勾选时包名过长超出屏幕，忽略超出部分
-		proxyScroll.Direction = fyne.ScrollVerticalOnly
-
-		// 重建应用复选框列表（根据"显示系统应用"开关过滤）
-		rebuildAppList := func() {
-			showSystem := showSystemAppsCheck == nil || showSystemAppsCheck.Checked
-			checkBoxes := make([]fyne.CanvasObject, 0, len(allApps)+1)
-
-			// 显示系统应用开关
-			checkBoxes = append(checkBoxes, showSystemAppsCheck)
-
-			// 已安装应用复选框（过滤系统应用；GoOut 自身不显示，永远不进 VPN）
-			for _, app := range allApps {
-				if app.Package == "com.gzjjjfree.goout" {
-					continue
-				}
-				if app.System && !showSystem {
-					continue
-				}
-				itemBox, ok := appItemMap[app.Package]
-				if !ok {
-					continue
-				}
-				checkBoxes = append(checkBoxes, itemBox)
-			}
-
-			proxyScroll.Content = container.NewVBox(checkBoxes...)
-			proxyScroll.Refresh()
-		}
-
-		// 异步加载应用列表
-		go func() {
-			apps, err := service.GetInstalledApps()
-			if err != nil {
-				log.Printf("[Settings] GetInstalledApps error: %v", err)
-				fyne.Do(func() {
-					proxyScroll.Content = widget.NewLabel("加载应用列表失败: " + err.Error())
-					proxyScroll.Refresh()
-				})
-				return
-			}
-			fyne.Do(func() {
-				allApps = apps
-
-				// 构建复选框列表
-				appCheckMap = make(map[string]*widget.Check)
-				appItemMap = make(map[string]fyne.CanvasObject)
-
-				// 显示系统应用开关（默认关闭，仅显示用户安装的应用）
-				showSystemAppsCheck = widget.NewCheck("显示系统应用", func(checked bool) {
-					rebuildAppList()
-				})
-				showSystemAppsCheck.SetChecked(false)
-
-				// 已安装应用复选框（全部创建，过滤由 rebuildAppList 负责；
-				// GoOut 自身应用不创建复选框，永远不进 VPN）
-				for _, app := range apps {
-					pkg := app.Package
-					name := app.Name
-					if name == "" {
-						name = pkg
-					}
-					// 使用 VBox 布局：Check 组件 + Label（支持自动换行）
-					// 未勾选时：Label 不换行，超出屏幕部分被裁剪（通过 ScrollVerticalOnly 禁止水平滚动）
-					// 勾选时：Label 自动换行显示完整包名
-					label := widget.NewLabel(fmt.Sprintf("%s (%s)", name, pkg))
-					label.Wrapping = fyne.TextWrapWord // 自动换行
-
-					chk := widget.NewCheck("", func(checked bool) {
-						// 复选框状态变化时，无需同步（getProxyApps 会读取当前状态）
-					})
-
-					// 初始化复选框状态
-					isChecked := false
-					for _, proxyPkg := range cfg.ProxyApps {
-						if strings.TrimSpace(proxyPkg) == pkg {
-							chk.SetChecked(true)
-							isChecked = true
-							break
-						}
-					}
-
-					// 根据勾选状态调整 Label 的换行行为
-					if !isChecked {
-						label.Wrapping = fyne.TextWrapOff // 未勾选时不换行
-					}
-
-					// 使用 Border 布局组合 Check 和 Label
-					itemBox := container.NewBorder(nil, nil, chk, nil, label)
-					appCheckMap[pkg] = chk
-					appItemMap[pkg] = itemBox
-				}
-
-				rebuildAppList()
-			})
-		}()
-	}
-
-	// 构建主设置 tab：仅 Android 显示代理 APP 区域
-	if runtime.GOOS == "android" {
-		// 「应用代理设置」按钮：打开原生四栏界面（总览/可能代理/不可能代理/系统应用），
-		// 通过 JNI 启动 AppClassificationActivity。该界面提供比本对话框复选框列表
-		// 更完整的分类管理（分流、批量操作、搜索、持久化）。
-		appClassBtn := widget.NewButton("应用代理设置（四栏分类界面）", func() {
+		appClassBtn := widget.NewButton("代理设置", func() {
 			go func() {
 				if err := service.OpenAppClassification(); err != nil {
 					log.Printf("[Settings] OpenAppClassification failed: %v", err)
@@ -251,24 +148,11 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			}()
 		})
-
-		header := container.NewVBox(
-			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			mainForm,
-			widget.NewSeparator(),
+		proxyTab = container.NewVBox(
+			widget.NewLabelWithStyle("应用代理设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			appClassBtn,
-			widget.NewLabel("提示：四栏界面提供完整的按应用分类管理（分流/批量/搜索），勾选状态自动持久化。"),
-			widget.NewSeparator(),
-			widget.NewLabelWithStyle("代理 APP 包名（勾选要进入代理的应用）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		)
-		mainTabContainer = container.NewBorder(header, nil, nil, nil, proxyScroll)
-	} else {
-		mainTabContainer = container.NewVBox(
-			widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			mainForm,
 		)
 	}
-	mainTab := mainTabContainer
 
 	inboundsContainer := container.NewVBox()
 	var updateInboundsUI func()
@@ -1013,6 +897,10 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		container.NewTabItem("出站设置", outboundTab),
 		container.NewTabItem("路由设置", container.NewVScroll(routingTab)),
 	)
+	// Android：添加「代理设置」tab
+	if runtime.GOOS == "android" && proxyTab != nil {
+		tabs.Append(container.NewTabItem("代理设置", proxyTab))
+	}
 
 	var lastCheckedConfigHash string
 	var hashMu sync.Mutex
@@ -1187,11 +1075,6 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			// 重置代理 APP 列表
 			cfg.ProxyApps = []string{}
 			setProxyApps([]string{})
-			if runtime.GOOS == "android" {
-				if err := service.SetProxyApps(cfg.ProxyApps); err != nil {
-					log.Printf("[Settings] SetProxyApps warning: %v", err)
-				}
-			}
 
 			updateInboundsUI()
 			updateOutboundsUI()

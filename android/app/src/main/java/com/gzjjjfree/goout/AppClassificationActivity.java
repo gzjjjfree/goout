@@ -45,7 +45,8 @@ import java.util.Set;
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
  *   <li><b>总览</b>：所有尚未归类的普通应用（系统应用不在此栏）。核心职责是分流：
- *       用户勾选后通过底部操作栏把应用分配到第二栏或第三栏；分配后从本栏移出。</li>
+ *       用户勾选后通过列表右侧的固定按钮（→ 可能代理 / → 不可能代理）把应用分配到
+ *       第二栏或第三栏；分配后从本栏移出。分类栏右侧另有「→ 总览」按钮可移回。</li>
  *   <li><b>可能会进入代理</b>：勾选机制，勾选即进入代理白名单。</li>
  *   <li><b>不可能进入代理</b>：勾选机制。⚠ 语义澄清：本栏名称表达的是"用户判断该应用
  *       不需要/不应该走代理"，但勾选行为与第二栏一致——<b>勾选即进入白名单</b>。
@@ -108,12 +109,18 @@ public class AppClassificationActivity extends Activity
     // 底部操作栏（多选模式）
     private LinearLayout bottomBar;
     private TextView selectionInfo;
-    private Button btnMoveToMaybe;
-    private Button btnMoveToNever;
-    private Button btnMoveToOverview;
     private Button btnSelectAll;
     private Button btnInvertSelect;
     private Button btnApplyWhitelist;
+
+    // 右侧固定分流按钮（总览栏：→ 可能代理 / → 不可能代理；分类栏：→ 总览）
+    private Button[] sideButtons = new Button[TAB_COUNT];
+    /** 总览栏有两个侧边按钮（→ 可能代理 / → 不可能代理），禁用状态需同时更新。 */
+    private Button[] overviewSideButtons = new Button[0];
+    private LinearLayout[] sideButtonColumns = new LinearLayout[TAB_COUNT];
+    private LinearLayout[] tabContentRows = new LinearLayout[TAB_COUNT];
+    private boolean narrowLayout = false;
+    private int narrowThresholdPx = 0;
 
     // Snackbar（简化实现：底部浮层 + Undo 按钮）
     private FrameLayout snackbarContainer;
@@ -132,10 +139,19 @@ public class AppClassificationActivity extends Activity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        narrowThresholdPx = dp(360);
         viewModel = new AppClassificationViewModel(this);
         viewModel.setListener(this);
         buildUi();
+        applyNarrowLayoutIfNeeded();
         viewModel.refresh();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 屏幕尺寸/方向变化时重新评估窄屏布局（按钮列竖排 ↔ 横排）
+        applyNarrowLayoutIfNeeded();
     }
 
     @Override
@@ -355,7 +371,7 @@ public class AppClassificationActivity extends Activity
         }
     }
 
-    /** 第一栏：总览（带分流操作提示）。 */
+    /** 第一栏：总览（带分流操作提示 + 右侧固定分流按钮）。 */
     private View buildOverviewTab() {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -364,15 +380,22 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("勾选应用后，用底部按钮分流到「可能代理」或「不可能代理」。未分类的应用不会进入代理。");
+        hint.setText("勾选应用后，用右侧按钮分流到「可能代理」或「不可能代理」。未分类的应用不会进入代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
         container.addView(hint, lpMatchWrap());
 
+        // 内容行：左侧列表（可滚动）+ 右侧固定按钮列（不随列表滚动）
+        LinearLayout contentRow = new LinearLayout(this);
+        contentRow.setOrientation(LinearLayout.HORIZONTAL);
+        contentRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        tabContentRows[TAB_OVERVIEW] = contentRow;
+
         FrameLayout listContainer = new FrameLayout(this);
         listContainer.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         ListViewEx listView = new ListViewEx(this);
         adapters[TAB_OVERVIEW] = new AppListAdapter(this, TAB_OVERVIEW);
@@ -389,12 +412,33 @@ public class AppClassificationActivity extends Activity
         emptyStates[TAB_OVERVIEW] = buildEmptyState("暂无未分类应用", "所有普通应用都已完成归类");
         listContainer.addView(emptyStates[TAB_OVERVIEW], matchParent());
 
-        container.addView(listContainer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        contentRow.addView(listContainer);
+
+        // 右侧固定按钮列：→ 可能代理 / → 不可能代理（竖向排列，位置固定）
+        LinearLayout sideColumn = new LinearLayout(this);
+        sideColumn.setOrientation(LinearLayout.VERTICAL);
+        sideColumn.setGravity(Gravity.TOP | Gravity.END);
+        sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
+        sideButtonColumns[TAB_OVERVIEW] = sideColumn;
+
+        Button btnMaybe = makeSideButton("→ 可能代理", Color.parseColor("#9C6ADE"));
+        btnMaybe.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.MAYBE_PROXY));
+        sideButtons[TAB_OVERVIEW] = btnMaybe;
+        sideColumn.addView(btnMaybe, sideBtnLp());
+
+        Button btnNever = makeSideButton("→ 不可能代理", Color.parseColor("#B26A00"));
+        btnNever.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.NEVER_PROXY));
+        sideColumn.addView(btnNever, sideBtnLp());
+
+        // 记录总览栏的两个侧边按钮，禁用状态需同时更新
+        overviewSideButtons = new Button[]{btnMaybe, btnNever};
+
+        contentRow.addView(sideColumn);
+        container.addView(contentRow);
         return container;
     }
 
-    /** 第二/三/四栏：分类列表（勾选机制）。 */
+    /** 第二/三/四栏：分类列表（勾选机制 + 右侧固定「→ 总览」按钮）。 */
     private View buildCategoryTab(int tabIndex) {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -416,9 +460,16 @@ public class AppClassificationActivity extends Activity
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
         container.addView(hint, lpMatchWrap());
 
+        // 内容行：左侧列表（可滚动）+ 右侧固定按钮列（不随列表滚动）
+        LinearLayout contentRow = new LinearLayout(this);
+        contentRow.setOrientation(LinearLayout.HORIZONTAL);
+        contentRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        tabContentRows[tabIndex] = contentRow;
+
         FrameLayout listContainer = new FrameLayout(this);
         listContainer.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         ListViewEx listView = new ListViewEx(this);
         adapters[tabIndex] = new AppListAdapter(this, tabIndex);
@@ -438,8 +489,22 @@ public class AppClassificationActivity extends Activity
         emptyStates[tabIndex] = buildEmptyState(emptyTitle, emptyDesc);
         listContainer.addView(emptyStates[tabIndex], matchParent());
 
-        container.addView(listContainer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        contentRow.addView(listContainer);
+
+        // 右侧固定按钮列：→ 总览（把本栏应用移回总览）
+        LinearLayout sideColumn = new LinearLayout(this);
+        sideColumn.setOrientation(LinearLayout.VERTICAL);
+        sideColumn.setGravity(Gravity.TOP | Gravity.END);
+        sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
+        sideButtonColumns[tabIndex] = sideColumn;
+
+        Button btnBack = makeSideButton("→ 总览", Color.parseColor("#757575"));
+        btnBack.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.UNCLASSIFIED));
+        sideButtons[tabIndex] = btnBack;
+        sideColumn.addView(btnBack, sideBtnLp());
+
+        contentRow.addView(sideColumn);
+        container.addView(contentRow);
         return container;
     }
 
@@ -544,22 +609,10 @@ public class AppClassificationActivity extends Activity
 
         bar.addView(row1, lpMatchWrap());
 
-        // 第二行：分流操作按钮
+        // 第二行：分流操作按钮（仅保留「应用白名单」；分流按钮已移至各栏右侧固定区域）
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setPadding(dp(12), dp(2), dp(12), dp(8));
-
-        btnMoveToMaybe = makeActionButton("→ 可能代理", Color.parseColor("#6200EE"));
-        btnMoveToMaybe.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.MAYBE_PROXY));
-        row2.addView(btnMoveToMaybe, actionBtnLp());
-
-        btnMoveToNever = makeActionButton("→ 不可能代理", Color.parseColor("#B26A00"));
-        btnMoveToNever.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.NEVER_PROXY));
-        row2.addView(btnMoveToNever, actionBtnLp());
-
-        btnMoveToOverview = makeActionButton("← 移回总览", Color.parseColor("#757575"));
-        btnMoveToOverview.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.UNCLASSIFIED));
-        row2.addView(btnMoveToOverview, actionBtnLp());
 
         btnApplyWhitelist = makeActionButton("应用白名单", Color.parseColor("#00897B"));
         btnApplyWhitelist.setOnClickListener(v -> onApplyWhitelist());
@@ -602,6 +655,137 @@ public class AppClassificationActivity extends Activity
                 0, dp(40), 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         return lp;
+    }
+
+    /**
+     * 创建右侧固定分流按钮（胶囊形，固定宽度，文案不换行）。
+     * 颜色通过 GradientDrawable 设置，禁用/启用状态由 updateSideButtonState() 切换背景色。
+     */
+    private Button makeSideButton(String text, int color) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(20));
+        bg.setColor(color);
+        b.setBackground(bg);
+        b.setTag(color);
+        return b;
+    }
+
+    /** 右侧固定按钮的布局参数：固定宽度 88dp、高度 40dp、按钮间距 8dp。 */
+    private LinearLayout.LayoutParams sideBtnLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                dp(88), dp(40));
+        lp.setMargins(0, dp(8), 0, 0);
+        return lp;
+    }
+
+    /**
+     * 窄屏（<360dp）适配：把各栏的右侧竖排按钮列改为列表下方横排。
+     * 通过切换 contentRow 的方向与按钮列的 LayoutParams 实现，
+     * 按钮本身不重建，仅改变容器布局与按钮的 LayoutParams。
+     */
+    private void applyNarrowLayoutIfNeeded() {
+        boolean narrow = getResources().getDisplayMetrics().widthPixels < narrowThresholdPx;
+        if (narrow == narrowLayout) {
+            return; // 布局模式未变化，无需重建
+        }
+        narrowLayout = narrow;
+        for (int i = 0; i < TAB_COUNT; i++) {
+            LinearLayout row = tabContentRows[i];
+            LinearLayout col = sideButtonColumns[i];
+            if (row == null || col == null) {
+                continue;
+            }
+            row.setOrientation(narrow ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+            // 移除按钮列，按新模式重新加入
+            row.removeView(col);
+            if (narrow) {
+                // 窄屏：按钮列横排在列表下方，按钮等宽均分
+                LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                colLp.setMargins(0, dp(4), 0, dp(4));
+                row.addView(col, colLp);
+                col.setOrientation(LinearLayout.HORIZONTAL);
+                col.setGravity(Gravity.CENTER_HORIZONTAL);
+                col.setPadding(dp(8), dp(4), dp(8), dp(4));
+                applySideButtonLayouts(col, true);
+            } else {
+                // 宽屏：按钮列竖排在列表右侧，按钮固定宽度
+                LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                row.addView(col, colLp);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setGravity(Gravity.TOP | Gravity.END);
+                col.setPadding(dp(4), dp(8), dp(8), dp(8));
+                applySideButtonLayouts(col, false);
+            }
+        }
+        // 布局切换后刷新按钮启用状态
+        for (int i = 0; i < TAB_COUNT; i++) {
+            updateSideButtonState(i, isSideButtonEnabled(i));
+        }
+    }
+
+    /**
+     * 批量更新按钮列内所有按钮的 LayoutParams（不重建按钮，仅改布局参数）。
+     * narrow=true：横排等宽（weight=1）；narrow=false：竖排固定宽度 88dp。
+     */
+    private void applySideButtonLayouts(LinearLayout col, boolean narrow) {
+        int count = col.getChildCount();
+        for (int j = 0; j < count; j++) {
+            View child = col.getChildAt(j);
+            LinearLayout.LayoutParams lp;
+            if (narrow) {
+                lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                lp.setMargins(dp(4), 0, dp(4), 0);
+            } else {
+                lp = sideBtnLp();
+            }
+            col.updateViewLayout(child, lp);
+        }
+    }
+
+    /** 更新某个栏的右侧分流按钮启用/禁用状态与背景色。 */
+    private void updateSideButtonState(int tabIndex, boolean enabled) {
+        if (tabIndex == TAB_OVERVIEW && overviewSideButtons.length > 0) {
+            // 总览栏有两个侧边按钮（→ 可能代理 / → 不可能代理），需同时更新
+            for (Button b : overviewSideButtons) {
+                applySideButtonStyle(b, enabled);
+            }
+            return;
+        }
+        Button b = sideButtons[tabIndex];
+        if (b == null) {
+            return;
+        }
+        applySideButtonStyle(b, enabled);
+    }
+
+    /** 应用单个侧边按钮的启用/禁用样式（背景色 + 文字色）。 */
+    private void applySideButtonStyle(Button b, boolean enabled) {
+        if (b == null) {
+            return;
+        }
+        b.setEnabled(enabled);
+        int baseColor = (Integer) b.getTag();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(20));
+        if (enabled) {
+            bg.setColor(baseColor);
+            b.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(Color.parseColor("#BDBDBD"));
+            b.setTextColor(Color.parseColor("#757575"));
+        }
+        b.setBackground(bg);
     }
 
     // ------------------------------------------------------------------
@@ -746,12 +930,9 @@ public class AppClassificationActivity extends Activity
             return;
         }
         AppClassificationViewModel.AppItem item = adapters[tabIndex].getItem(position);
-        Set<String> sel = viewModel.getSelection();
-        if (sel.contains(item.packageName)) {
-            sel.remove(item.packageName);
-        } else {
-            sel.add(item.packageName);
-        }
+        // 修复：必须通过 ViewModel 的方法操作内部真实 selection 集合。
+        // 此前直接修改 getSelection() 返回的防御性副本，导致选中状态永远不生效。
+        viewModel.toggleSelection(item.packageName);
         updateSelectionUi();
         adapters[tabIndex].notifyDataSetChanged();
     }
@@ -780,6 +961,20 @@ public class AppClassificationActivity extends Activity
     private void onMoveSelection(AppClassificationStore.Category category) {
         Set<String> sel = viewModel.getSelection();
         if (sel.isEmpty()) {
+            // 分类栏「→ 总览」不依赖多选：把当前栏全部应用移回总览
+            if (category == AppClassificationStore.Category.UNCLASSIFIED
+                    && currentTab != TAB_OVERVIEW) {
+                List<String> all = new ArrayList<>();
+                for (AppClassificationViewModel.AppItem item : getCurrentItems(currentTab)) {
+                    all.add(item.packageName);
+                }
+                if (all.isEmpty()) {
+                    showToast("当前栏没有应用");
+                    return;
+                }
+                movePackagesToOverview(all);
+                return;
+            }
             showToast("请先在总览栏勾选要分流的应用");
             return;
         }
@@ -800,6 +995,41 @@ public class AppClassificationActivity extends Activity
         final List<String> movedPkgs = pkgs;
         showSnackbar("已移动 " + pkgs.size() + " 个应用", () -> {
             // 撤销：把每个应用恢复到它移动前的分类（按旧分类分组恢复）
+            Map<AppClassificationStore.Category, List<String>> byOldCategory = new HashMap<>();
+            for (String pkg : movedPkgs) {
+                AppClassificationStore.Category old = oldCategories.get(pkg);
+                if (old == null) {
+                    old = AppClassificationStore.Category.UNCLASSIFIED;
+                }
+                byOldCategory.computeIfAbsent(old, k -> new ArrayList<>()).add(pkg);
+            }
+            for (Map.Entry<AppClassificationStore.Category, List<String>> e : byOldCategory.entrySet()) {
+                viewModel.assignToCategory(e.getValue(), e.getKey());
+            }
+        });
+    }
+
+    /**
+     * 把指定应用移回总览栏（分类栏「→ 总览」按钮使用）。
+     * 与 onMoveSelection 的撤销逻辑一致：记录旧分类，Snackbar 可撤销。
+     */
+    private void movePackagesToOverview(List<String> pkgs) {
+        if (pkgs == null || pkgs.isEmpty()) {
+            return;
+        }
+        final Map<String, AppClassificationStore.Category> oldCategories = new HashMap<>();
+        AppClassificationStore store = AppClassificationStore.getInstance(this);
+        for (String pkg : pkgs) {
+            AppClassificationStore.AppRecord rec = store.getRecord(pkg);
+            oldCategories.put(pkg, rec != null ? rec.category : AppClassificationStore.Category.UNCLASSIFIED);
+        }
+
+        viewModel.moveToOverview(pkgs);
+        viewModel.clearSelection();
+        updateSelectionUi();
+
+        final List<String> movedPkgs = pkgs;
+        showSnackbar("已移回总览 " + pkgs.size() + " 个应用", () -> {
             Map<AppClassificationStore.Category, List<String>> byOldCategory = new HashMap<>();
             for (String pkg : movedPkgs) {
                 AppClassificationStore.Category old = oldCategories.get(pkg);
@@ -938,24 +1168,33 @@ public class AppClassificationActivity extends Activity
     private void updateSelectionUi() {
         Set<String> sel = viewModel.getSelection();
         boolean globalProxy = viewModel.isGlobalProxyEnabled();
-        
+
         if (globalProxy) {
             // 全局代理模式：显示提示信息
             selectionInfo.setText("全局代理模式：所有应用都将走代理");
-            btnMoveToMaybe.setEnabled(false);
-            btnMoveToNever.setEnabled(false);
-            btnMoveToOverview.setEnabled(false);
         } else if (currentTab == TAB_OVERVIEW) {
             selectionInfo.setText(sel.isEmpty() ? "未选择应用" : "已选择 " + sel.size() + " 个应用");
-            btnMoveToMaybe.setEnabled(!sel.isEmpty());
-            btnMoveToNever.setEnabled(!sel.isEmpty());
-            btnMoveToOverview.setEnabled(false); // 总览栏无"移回"操作
         } else {
             selectionInfo.setText("当前栏勾选即进入白名单");
-            btnMoveToMaybe.setEnabled(false);
-            btnMoveToNever.setEnabled(false);
-            btnMoveToOverview.setEnabled(true); // 分类栏可移回总览
         }
+
+        // 刷新各栏右侧固定分流按钮的启用/禁用状态
+        for (int i = 0; i < TAB_COUNT; i++) {
+            updateSideButtonState(i, isSideButtonEnabled(i));
+        }
+    }
+
+    /** 判断某个栏的右侧分流按钮当前是否可用。 */
+    private boolean isSideButtonEnabled(int tabIndex) {
+        if (viewModel.isGlobalProxyEnabled()) {
+            return false;
+        }
+        if (tabIndex == TAB_OVERVIEW) {
+            // 总览栏：有选中应用才可分流
+            return !viewModel.getSelection().isEmpty();
+        }
+        // 分类栏「→ 总览」：栏内有应用即可用（移回操作不依赖多选）
+        return !getCurrentItems(tabIndex).isEmpty();
     }
 
     // ------------------------------------------------------------------
