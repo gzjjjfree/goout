@@ -389,20 +389,6 @@ public final class AppClassificationViewModel {
         selection.clear();
     }
 
-    /**
-     * 恢复选中应用集合（Activity 重建/进程重启时从 savedInstanceState 恢复）。
-     * 只恢复仍然存在的包名（扫描后可能已卸载），避免脏数据。
-     */
-    public void restoreSelection(List<String> packageNames) {
-        if (packageNames == null || packageNames.isEmpty()) {
-            return;
-        }
-        synchronized (selection) {
-            selection.clear();
-            selection.addAll(packageNames);
-        }
-    }
-
     /** 设置指定栏的搜索词（触发重新过滤）。tabIndex: 0=总览 1=可能代理 2=不可能代理 3=系统应用 */
     public void setSearchQueryForTab(int tabIndex, String query) {
         if (tabIndex < 0 || tabIndex >= tabSearchQueries.length) {
