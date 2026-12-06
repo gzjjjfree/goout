@@ -83,8 +83,8 @@ public class AppClassificationActivity extends Activity
     private static final String TAB_INDICATOR_COLOR = "#1976D2";
 
     private AppClassificationViewModel viewModel;
-    /** 当前选中的标签索引（替代原 TabHost.getCurrentTab()）。 */
-    private int currentTab = TAB_OVERVIEW;
+    /** 当前选中的标签索引（替代原 TabHost.getCurrentTab()）。初始化为 -1 表示尚未选中任何标签。 */
+    private int currentTab = -1;
     /** 顶部标签行容器（4 个标签 TextView）。 */
     private LinearLayout tabRow;
     /** 标签文字视图数组（用于切换选中样式）。 */

@@ -11,7 +11,8 @@
 
     <application
         android:extractNativeLibs="true"
-        android:label="GoOut">
+        android:label="GoOut"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <service
             android:name=".GoOutVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
@@ -22,11 +23,13 @@
         </service>
 
         <!-- 按应用包名配置代理的四栏设置界面。
-             exported=false：仅本应用内部通过 JNI/Intent 启动，不暴露给其他应用。 -->
+             exported=false：仅本应用内部通过 JNI/Intent 启动，不暴露给其他应用。
+             theme：使用 Material Light 主题，确保 Button/AlertDialog 等组件正常渲染。 -->
         <activity
             android:name=".AppClassificationActivity"
             android:exported="false"
             android:label="应用代理设置"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>
