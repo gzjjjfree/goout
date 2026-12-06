@@ -232,7 +232,6 @@ public class AppClassificationActivity extends Activity
         });
         snackbar.addView(snackbarUndo);
 
-        setContentView(root);
         // 把 snackbar 加到内容层之上（用 FrameLayout 包裹 root）
         FrameLayout contentRoot = new FrameLayout(this);
         contentRoot.addView(root, new FrameLayout.LayoutParams(
