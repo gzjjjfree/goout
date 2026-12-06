@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   第二栏 = category == MAYBE_PROXY 的应用
  *   第三栏 = category == NEVER_PROXY 的应用
  *   第四栏 = category == SYSTEM 的应用（系统应用初始默认归入此栏）
- *   白名单 = 二/三/四栏中 checked == true 的包名并集
+ *   白名单 = 所有 whitelisted == true 的应用包名并集（独立于分类，任何移动都不清除）
  * </pre>
  *
  * <p>注意：总览栏不过滤系统应用——所有应用（含系统应用）都显示在总览栏中。
@@ -57,13 +57,15 @@ public final class AppClassificationViewModel {
         public final boolean disabled;
         public final long firstInstallTime;
         public final long lastUpdateTime;
-        /** 是否勾选（进入白名单）。仅二/三/四栏有意义。 */
+        /** 当前栏的临时勾选状态（不等于白名单，与白名单显示无关）。 */
         public final boolean checked;
+        /** 是否进入代理白名单（独立于分类与勾选，任何移动都不清除；UI 仅以底色标识）。 */
+        public final boolean whitelisted;
         /** 首次发现时间（用于"按安装时间排序"的兜底）。 */
         public final long firstSeen;
 
         public AppItem(String packageName, String name, boolean system, boolean disabled,
-                       long firstInstallTime, long lastUpdateTime, boolean checked, long firstSeen) {
+                       long firstInstallTime, long lastUpdateTime, boolean checked, boolean whitelisted, long firstSeen) {
             this.packageName = packageName;
             this.name = name;
             this.system = system;
@@ -71,6 +73,7 @@ public final class AppClassificationViewModel {
             this.firstInstallTime = firstInstallTime;
             this.lastUpdateTime = lastUpdateTime;
             this.checked = checked;
+            this.whitelisted = whitelisted;
             this.firstSeen = firstSeen;
         }
     }
@@ -95,7 +98,7 @@ public final class AppClassificationViewModel {
         public final List<AppItem> neverProxy;
         /** 第四栏：系统应用（系统应用初始默认归入此栏）。 */
         public final List<AppItem> systemApps;
-        /** 最终白名单（二/三/四栏勾选并集），已排序。 */
+        /** 最终白名单（所有 whitelisted=true 的应用包名并集），已排序。 */
         public final List<String> whitelist;
         /** 是否正在扫描。 */
         public final boolean scanning;
@@ -222,7 +225,7 @@ public final class AppClassificationViewModel {
             AppItem item = new AppItem(
                     pkg, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
-                    rec.checked, rec.firstSeen);
+                    rec.checked, rec.whitelisted, rec.firstSeen);
 
             // 总览栏显示全部应用（含系统应用），不过滤系统应用。
             // 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
@@ -255,7 +258,7 @@ public final class AppClassificationViewModel {
             AppItem item = new AppItem(
                     info2.packageName, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
-                    false, System.currentTimeMillis());
+                    false, false, System.currentTimeMillis());
             overview.add(item);
             if (info2.system) {
                 systemApps.add(item);
@@ -320,9 +323,9 @@ public final class AppClassificationViewModel {
     /**
      * 把应用从总览栏移入指定分类栏（分流操作）。
      *
-     * <p>白名单持久化语义：应用被移动到其它分类栏时，其 checked（白名单）状态
-     * 由 {@link AppClassificationStore#setCategoryBatch} 保留——只有显式取消勾选
-     * 或移回总览（UNCLASSIFIED）才会清除。本方法不做任何额外的勾选清除。
+     * <p>白名单持久化语义：任何分类移动（包括移回总览 UNCLASSIFIED）都保留
+     * checked 与 whitelisted 状态——白名单独立于分类，只有用户通过「应用白名单」
+     * 按钮显式设置/取消时才改变。本方法不做任何额外的勾选/白名单清除。
      */
     public void assignToCategory(List<String> packageNames, AppClassificationStore.Category category) {
         if (packageNames == null || packageNames.isEmpty() || category == null) {
@@ -340,12 +343,31 @@ public final class AppClassificationViewModel {
     /**
      * 把应用移回总览栏（撤销分类）。
      *
-     * <p>白名单持久化语义：移回总览（UNCLASSIFIED）会清除 checked（白名单移除），
-     * 这是 Store 的既定语义。撤销操作必须同时恢复旧分类与旧 checked 状态，
-     * 否则撤销后白名单无法还原——调用方（UI 层）负责在撤销时显式恢复勾选。
+     * <p>白名单持久化语义：移回总览（UNCLASSIFIED）只改变分类，保留 checked 与
+     * whitelisted 状态——白名单独立于分类，任何移动都不清除。
      */
     public void moveToOverview(List<String> packageNames) {
         assignToCategory(packageNames, AppClassificationStore.Category.UNCLASSIFIED);
+    }
+
+    /**
+     * 「应用白名单」按钮：把当前栏中已勾选的应用加入白名单，未勾选的应用取消白名单。
+     * 所有栏同一逻辑。白名单独立于分类，任何移动都不清除。
+     *
+     * @param packageNames 当前栏中所有应用的包名列表
+     * @param checkedPackages 当前栏中已勾选的应用包名集合
+     */
+    public void applyWhitelistForTab(List<String> packageNames, Set<String> checkedPackages) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            return;
+        }
+        Map<String, Boolean> whitelists = new HashMap<>();
+        for (String pkg : packageNames) {
+            boolean checked = checkedPackages != null && checkedPackages.contains(pkg);
+            whitelists.put(pkg, checked);
+        }
+        store.setWhitelistedBatch(whitelists);
+        recomputeAndEmit();
     }
 
     /**
@@ -399,7 +421,7 @@ public final class AppClassificationViewModel {
         return systemPkgs.size();
     }
 
-    /** 切换单个应用的勾选状态（仅二/三/四栏有效）。 */
+    /** 切换单个应用的勾选状态（当前栏的临时选中状态，不等于白名单）。 */
     public void toggleChecked(String packageName) {
         UiState s = lastState;
         if (s == null) {
@@ -476,7 +498,7 @@ public final class AppClassificationViewModel {
 
     /**
      * 计算当前白名单并同步到代理层（Go 侧 SetProxyApps）。
-     * 由 UI 层在"应用变更"时调用；返回白名单列表供日志/调试。
+     * 由 UI 层在"应用白名单"按钮点击时调用；返回白名单列表供日志/调试。
      *
      * 注意：如果全局代理开关开启，白名单为空列表（表示代理所有应用）。
      */
@@ -505,6 +527,12 @@ public final class AppClassificationViewModel {
         recomputeAndEmit();
     }
 
+    /**
+     * 判断某应用在分类栏中是否处于勾选状态（checked 是每栏独立的临时选中状态）。
+     * 注意：总览栏显示全部应用（含已归类应用），但总览栏的复选框是"多选选中"
+     * （selection 集合），与分类栏的 checked 是两套状态。toggleChecked 只在
+     * 分类栏被调用，因此这里只查分类栏（二/三/四栏），不查总览栏。
+     */
     private boolean isCheckedInState(UiState s, String packageName) {
         for (AppItem item : s.maybeProxy) {
             if (item.packageName.equals(packageName)) {

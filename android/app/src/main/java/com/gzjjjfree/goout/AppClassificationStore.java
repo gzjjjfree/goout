@@ -14,16 +14,17 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 应用分类与勾选状态的持久化存储（SharedPreferences + JSON）。
+ * 应用分类与白名单状态的持久化存储（SharedPreferences + JSON）。
  *
  * <p>数据模型：
  * <pre>
  * {
- *   "version": 1,
+ *   "version": 2,
  *   "apps": {
  *     "com.example.app": {
  *       "category": "MAYBE_PROXY",   // UNCLASSIFIED | MAYBE_PROXY | NEVER_PROXY | SYSTEM
- *       "checked": true,             // 是否进入代理白名单
+ *       "checked": true,             // 当前栏的临时勾选状态（不等于白名单）
+ *       "whitelisted": true,         // 是否进入代理白名单（独立于分类，任何移动都不清除）
  *       "firstSeen": 1700000000000,  // 首次发现时间（毫秒）
  *       "lastSeen": 1700000000000    // 最近一次扫描时间（毫秒）
  *     }
@@ -33,11 +34,13 @@ import java.util.Set;
  *
  * <p>设计要点：
  * <ul>
- *   <li>键为包名，值为分类枚举 + 勾选布尔状态，进程/应用/系统重启后不丢失。</li>
- *   <li>白名单语义：最终生效的代理白名单 = 三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）
- *       中所有 checked=true 的应用包名的并集。UNCLASSIFIED 的应用永远不进白名单。</li>
+ *   <li>键为包名，值为分类枚举 + 勾选布尔状态 + 白名单布尔状态，进程/应用/系统重启后不丢失。</li>
+ *   <li>白名单语义：最终生效的代理白名单 = 所有 whitelisted=true 的应用包名并集。
+ *       白名单独立于分类，任何分类移动都不清除白名单状态。</li>
  *   <li>分类互斥：一个应用同一时刻只能属于一个分类（category 字段单值），
- *       从分类栏"移回总览"即把 category 置为 UNCLASSIFIED 并清除 checked。</li>
+ *       从分类栏"移回总览"即把 category 置为 UNCLASSIFIED，但保留 checked 与 whitelisted。</li>
+ *   <li>勾选（checked）只是当前栏的临时选中状态，不等于白名单；
+ *       白名单（whitelisted）由「应用白名单」按钮显式设置。</li>
  *   <li>系统应用初始默认归入 SYSTEM 栏（第四栏），但总览栏仍显示全部应用（含系统应用）。</li>
  *   <li>卸载清理：{@link #pruneMissingApps(Set)} 在每次扫描后调用，删除已卸载应用的残留记录。</li>
  *   <li>使用 SharedPreferences 而非 Room：本应用数据量小（数百条），
@@ -84,13 +87,17 @@ public final class AppClassificationStore {
     /** 单个应用的分类记录。 */
     public static final class AppRecord {
         public Category category;
+        /** 当前栏的临时勾选状态（不等于白名单，与白名单显示无关）。 */
         public boolean checked;
+        /** 是否进入代理白名单（独立于分类与勾选，任何移动都不清除；UI 仅以底色标识）。 */
+        public boolean whitelisted;
         public long firstSeen;
         public long lastSeen;
 
-        public AppRecord(Category category, boolean checked, long firstSeen, long lastSeen) {
+        public AppRecord(Category category, boolean checked, boolean whitelisted, long firstSeen, long lastSeen) {
             this.category = category == null ? Category.UNCLASSIFIED : category;
             this.checked = checked;
+            this.whitelisted = whitelisted;
             this.firstSeen = firstSeen;
             this.lastSeen = lastSeen;
         }
@@ -99,6 +106,7 @@ public final class AppClassificationStore {
             JSONObject o = new JSONObject();
             o.put("category", category.getValue());
             o.put("checked", checked);
+            o.put("whitelisted", whitelisted);
             o.put("firstSeen", firstSeen);
             o.put("lastSeen", lastSeen);
             return o;
@@ -107,16 +115,17 @@ public final class AppClassificationStore {
         static AppRecord fromJson(JSONObject o) {
             Category c = Category.fromValue(o.optString("category", null));
             boolean checked = o.optBoolean("checked", false);
+            boolean whitelisted = o.optBoolean("whitelisted", false);
             long firstSeen = o.optLong("firstSeen", 0L);
             long lastSeen = o.optLong("lastSeen", 0L);
-            return new AppRecord(c, checked, firstSeen, lastSeen);
+            return new AppRecord(c, checked, whitelisted, firstSeen, lastSeen);
         }
     }
 
     private static final String PREFS_NAME = "goout_app_classification";
     private static final String KEY_DATA = "classification_data";
     private static final String KEY_GLOBAL_PROXY = "global_proxy_enabled";
-    private static final int DATA_VERSION = 1;
+    private static final int DATA_VERSION = 2;
 
     private static final Object LOCK = new Object();
     private static volatile AppClassificationStore sInstance;
@@ -125,7 +134,7 @@ public final class AppClassificationStore {
     // 内存缓存：包名 -> 记录。避免每次读取都解析 JSON。
     private final Map<String, AppRecord> cache = new HashMap<>();
     private boolean cacheLoaded = false;
-    // 全局代理开关：true = 全局代理（白名单为空），false = 白名单模式（只代理勾选的应用）
+    // 全局代理开关：true = 全局代理（白名单为空），false = 白名单模式（只代理 whitelisted=true 的应用）
     private boolean globalProxyEnabled = false;
 
     private AppClassificationStore(Context context) {
@@ -175,8 +184,8 @@ public final class AppClassificationStore {
     /**
      * 计算最终生效的代理白名单：
      * - 如果全局代理开关开启（globalProxyEnabled=true），返回空集合（表示代理所有应用）
-     * - 否则，返回三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）中所有 checked=true 的包名并集
-     * UNCLASSIFIED 的应用永远不进白名单。
+     * - 否则，返回所有 whitelisted=true 的应用包名并集。
+     * 白名单独立于分类，任何分类移动都不清除白名单状态。
      */
     public Set<String> computeWhitelist() {
         ensureLoaded();
@@ -188,14 +197,10 @@ public final class AppClassificationStore {
             Set<String> whitelist = new HashSet<>();
             for (Map.Entry<String, AppRecord> e : cache.entrySet()) {
                 AppRecord r = e.getValue();
-                if (r == null || !r.checked) {
+                if (r == null || !r.whitelisted) {
                     continue;
                 }
-                if (r.category == Category.MAYBE_PROXY
-                        || r.category == Category.NEVER_PROXY
-                        || r.category == Category.SYSTEM) {
-                    whitelist.add(e.getKey());
-                }
+                whitelist.add(e.getKey());
             }
             return whitelist;
         }
@@ -207,11 +212,8 @@ public final class AppClassificationStore {
 
     /**
      * 设置应用的分类。分类互斥：设置新分类会覆盖旧分类。
-     * 移回总览（UNCLASSIFIED）时自动清除 checked 状态。
-     *
-     * <p>白名单持久化语义：在分类栏之间移动（如 MAYBE_PROXY → NEVER_PROXY）时，
-     * checked 状态必须保留——白名单是长期生效的配置，只有用户显式取消勾选
-     * （{@link #setChecked(String, boolean)} 传 false）或移回总览时才应被移除。
+     * 任何分类移动（包括移回总览 UNCLASSIFIED）都保留 checked 与 whitelisted 状态——
+     * 白名单是长期生效的配置，只有用户通过「应用白名单」按钮显式设置/取消时才改变。
      */
     public void setCategory(String packageName, Category category) {
         if (packageName == null || category == null) {
@@ -222,23 +224,22 @@ public final class AppClassificationStore {
             long now = System.currentTimeMillis();
             AppRecord r = cache.get(packageName);
             if (r == null) {
-                r = new AppRecord(category, false, now, now);
+                r = new AppRecord(category, false, false, now, now);
             } else {
                 r.category = category;
                 r.lastSeen = now;
-                if (category == Category.UNCLASSIFIED) {
-                    // 移回总览：清除勾选，确保不会残留在白名单中
-                    r.checked = false;
-                }
-                // 注意：移入其它分类栏（非 UNCLASSIFIED）时不清除 checked，
-                // 保留白名单状态（修复：已勾选应用被移动后白名单丢失的缺陷）。
+                // 注意：任何分类移动都不清除 checked 与 whitelisted，
+                // 保留白名单状态（白名单独立于分类，任何移动都不清除）。
             }
             cache.put(packageName, r);
             persistLocked();
         }
     }
 
-    /** 设置应用的勾选状态（仅对已分类应用有意义；UI 层应保证只对二/三/四栏调用）。 */
+    /**
+     * 设置应用的勾选状态（当前栏的临时选中状态，不等于白名单）。
+     * 对所有分类的应用都有效（包括 UNCLASSIFIED 总览栏）。
+     */
     public void setChecked(String packageName, boolean checked) {
         if (packageName == null) {
             return;
@@ -248,9 +249,6 @@ public final class AppClassificationStore {
             AppRecord r = cache.get(packageName);
             if (r == null) {
                 // 未分类应用不允许勾选（防御性处理：静默忽略）
-                return;
-            }
-            if (r.category == Category.UNCLASSIFIED) {
                 return;
             }
             r.checked = checked;
@@ -270,7 +268,7 @@ public final class AppClassificationStore {
             long now = System.currentTimeMillis();
             for (Map.Entry<String, Boolean> e : checks.entrySet()) {
                 AppRecord r = cache.get(e.getKey());
-                if (r == null || r.category == Category.UNCLASSIFIED) {
+                if (r == null) {
                     continue;
                 }
                 r.checked = Boolean.TRUE.equals(e.getValue());
@@ -281,12 +279,49 @@ public final class AppClassificationStore {
     }
 
     /**
+     * 设置应用的白名单状态（独立于分类，任何移动都不清除）。
+     * 由「应用白名单」按钮显式调用。
+     */
+    public void setWhitelisted(String packageName, boolean whitelisted) {
+        if (packageName == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            ensureLoaded();
+            AppRecord r = cache.get(packageName);
+            if (r == null) {
+                return;
+            }
+            r.whitelisted = whitelisted;
+            r.lastSeen = System.currentTimeMillis();
+            cache.put(packageName, r);
+            persistLocked();
+        }
+    }
+
+    /** 批量设置白名单状态（「应用白名单」按钮批量操作时使用）。 */
+    public void setWhitelistedBatch(Map<String, Boolean> whitelists) {
+        if (whitelists == null || whitelists.isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            ensureLoaded();
+            long now = System.currentTimeMillis();
+            for (Map.Entry<String, Boolean> e : whitelists.entrySet()) {
+                AppRecord r = cache.get(e.getKey());
+                if (r == null) {
+                    continue;
+                }
+                r.whitelisted = Boolean.TRUE.equals(e.getValue());
+                r.lastSeen = now;
+            }
+            persistLocked();
+        }
+    }
+
+    /**
      * 批量把应用移入指定分类（总览栏分流操作）。
-     * 移入非 UNCLASSIFIED 分类时保留原 checked 状态（若原本未勾选则保持未勾选）；
-     * 移回 UNCLASSIFIED 时清除 checked。
-     *
-     * <p>白名单持久化语义：分类栏之间移动（如 MAYBE_PROXY → SYSTEM）时 checked 必须保留，
-     * 与 {@link #setCategory(String, Category)} 的单条语义保持一致。
+     * 任何分类移动都保留 checked 与 whitelisted 状态。
      */
     public void setCategoryBatch(Map<String, Category> assignments) {
         if (assignments == null || assignments.isEmpty()) {
@@ -303,13 +338,11 @@ public final class AppClassificationStore {
                 }
                 AppRecord r = cache.get(pkg);
                 if (r == null) {
-                    r = new AppRecord(cat, false, now, now);
+                    r = new AppRecord(cat, false, false, now, now);
                 } else {
                     r.category = cat;
                     r.lastSeen = now;
-                    if (cat == Category.UNCLASSIFIED) {
-                        r.checked = false;
-                    }
+                    // 注意：任何分类移动都不清除 checked 与 whitelisted
                 }
                 cache.put(pkg, r);
             }
@@ -354,7 +387,7 @@ public final class AppClassificationStore {
                     // 此分类仅决定应用初始归属哪一栏，不影响总览栏的显示。
                     Category initial = (systemPackages != null && systemPackages.contains(pkg))
                             ? Category.SYSTEM : Category.UNCLASSIFIED;
-                    cache.put(pkg, new AppRecord(initial, false, now, now));
+                    cache.put(pkg, new AppRecord(initial, false, false, now, now));
                     newlySeen.add(pkg);
                 } else {
                     r.lastSeen = now;
@@ -400,7 +433,7 @@ public final class AppClassificationStore {
     /**
      * 获取全局代理开关状态。
      * true = 全局代理（白名单为空，代理所有应用）
-     * false = 白名单模式（只代理勾选的应用）
+     * false = 白名单模式（只代理 whitelisted=true 的应用）
      */
     public boolean isGlobalProxyEnabled() {
         ensureLoaded();
@@ -411,7 +444,7 @@ public final class AppClassificationStore {
 
     /**
      * 设置全局代理开关状态。
-     * @param enabled true = 全局代理，false = 白名单模式
+     * @param enabled true = 全局代理（白名单为空），false = 白名单模式（只代理 whitelisted=true 的应用）
      */
     public void setGlobalProxyEnabled(boolean enabled) {
         synchronized (LOCK) {
@@ -485,6 +518,6 @@ public final class AppClassificationStore {
     }
 
     private static AppRecord copyOf(AppRecord r) {
-        return new AppRecord(r.category, r.checked, r.firstSeen, r.lastSeen);
+        return new AppRecord(r.category, r.checked, r.whitelisted, r.firstSeen, r.lastSeen);
     }
 }

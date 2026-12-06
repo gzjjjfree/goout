@@ -25,7 +25,7 @@ import java.util.List;
  *   <li>总览栏 = 全部应用（含系统应用与已归类应用）；总览不过滤任何应用</li>
  *   <li>系统应用初始默认归入「系统应用」栏（第四栏）</li>
  *   <li>分类互斥：应用移入某分类后 category 字段被覆盖（单值互斥）</li>
- *   <li>白名单 = 二/三/四栏勾选并集</li>
+ *   <li>白名单 = 所有 whitelisted=true 的应用包名并集（独立于分类，任何移动都不清除）</li>
  * </ul>
  *
  * <p>注意：ViewModel 依赖 AppScanner.scan(Context) 枚举已安装应用，
@@ -46,33 +46,35 @@ public class AppClassificationViewModelTest {
     }
 
     /**
-     * 验证白名单计算：仅二/三/四栏 checked=true 的并集。
+     * 验证白名单计算：所有 whitelisted=true 的应用包名并集（独立于分类）。
      * （直接测试 Store.computeWhitelist，ViewModel 的 applyWhitelist 依赖它）
      */
     @Test
-    public void testWhitelistIsUnionOfCheckedInThreeCategories() {
+    public void testWhitelistIsUnionOfWhitelistedApps() {
         store.setCategory("com.proxy1", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.proxy1", true);
+        store.setWhitelisted("com.proxy1", true);
 
         store.setCategory("com.proxy2", AppClassificationStore.Category.MAYBE_PROXY);
-        // 未勾选
+        // 未加入白名单
 
         store.setCategory("com.never1", AppClassificationStore.Category.NEVER_PROXY);
-        store.setChecked("com.never1", true);
+        store.setWhitelisted("com.never1", true);
 
         store.setCategory("com.sys1", AppClassificationStore.Category.SYSTEM);
-        store.setChecked("com.sys1", true);
+        store.setWhitelisted("com.sys1", true);
 
         store.setCategory("com.overview1", AppClassificationStore.Category.UNCLASSIFIED);
-        // 总览栏应用即使"被勾选"（防御性）也不进白名单
+        // 总览栏应用也可加入白名单（白名单独立于分类）
+        store.setWhitelisted("com.overview1", true);
 
         List<String> whitelist = new java.util.ArrayList<>(store.computeWhitelist());
         Collections.sort(whitelist);
 
-        assertEquals(3, whitelist.size());
+        assertEquals(4, whitelist.size());
         assertEquals("com.never1", whitelist.get(0));
-        assertEquals("com.proxy1", whitelist.get(1));
-        assertEquals("com.sys1", whitelist.get(2));
+        assertEquals("com.overview1", whitelist.get(1));
+        assertEquals("com.proxy1", whitelist.get(2));
+        assertEquals("com.sys1", whitelist.get(3));
     }
 
     /**
@@ -96,18 +98,18 @@ public class AppClassificationViewModelTest {
     }
 
     /**
-     * 验证移回总览清除勾选（撤销分类后不进白名单）。
+     * 验证移回总览保留白名单状态（白名单独立于分类，任何移动都不清除）。
      */
     @Test
-    public void testMoveToOverviewRemovesFromWhitelist() {
+    public void testMoveToOverviewPreservesWhitelist() {
         String pkg = "com.test.app";
         store.setCategory(pkg, AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked(pkg, true);
+        store.setWhitelisted(pkg, true);
         assertTrue(store.computeWhitelist().contains(pkg));
 
         store.setCategory(pkg, AppClassificationStore.Category.UNCLASSIFIED);
-        assertFalse(store.computeWhitelist().contains(pkg));
-        assertFalse(store.getRecord(pkg).checked);
+        assertTrue("移回总览后应用必须仍在白名单中", store.computeWhitelist().contains(pkg));
+        assertTrue("移回总览后 whitelisted 必须保留", store.getRecord(pkg).whitelisted);
     }
 
     /**
@@ -128,15 +130,15 @@ public class AppClassificationViewModelTest {
     }
 
     /**
-     * 缺陷回归：已勾选应用被移动到其它分类栏后，白名单状态必须保留。
+     * 缺陷回归：已加入白名单的应用被移动到其它分类栏后，白名单状态必须保留。
      * 模拟 ViewModel.assignToCategory（批量移动）的完整链路：
-     * 勾选 → 批量移入其它分类 → checked 保留 → 白名单仍包含该应用。
+     * 加入白名单 → 批量移入其它分类 → whitelisted 保留 → 白名单仍包含该应用。
      */
     @Test
-    public void testCheckedStatePreservedAfterMoveToOtherCategory() {
+    public void testWhitelistedStatePreservedAfterMoveToOtherCategory() {
         String pkg = "com.move.app";
         store.setCategory(pkg, AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked(pkg, true);
+        store.setWhitelisted(pkg, true);
         assertTrue(store.computeWhitelist().contains(pkg));
 
         // 模拟"移动到其它栏"：批量移入 NEVER_PROXY
@@ -146,24 +148,24 @@ public class AppClassificationViewModelTest {
 
         AppClassificationStore.AppRecord rec = store.getRecord(pkg);
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
-        assertTrue("移动分类后 checked 必须保留（白名单持久化缺陷修复）", rec.checked);
+        assertTrue("移动分类后 whitelisted 必须保留（白名单独立于分类）", rec.whitelisted);
         assertTrue("移动分类后应用必须仍在白名单中", store.computeWhitelist().contains(pkg));
     }
 
     /**
-     * 缺陷回归：勾选状态在多次栏间移动后依然保留（白名单长期生效）。
+     * 缺陷回归：白名单状态在多次栏间移动后依然保留（白名单长期生效）。
      */
     @Test
-    public void testCheckedStateSurvivesMultipleMoves() {
+    public void testWhitelistedStateSurvivesMultipleMoves() {
         String pkg = "com.multi.move";
         store.setCategory(pkg, AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked(pkg, true);
+        store.setWhitelisted(pkg, true);
 
         store.setCategory(pkg, AppClassificationStore.Category.NEVER_PROXY);
-        assertTrue(store.getRecord(pkg).checked);
+        assertTrue(store.getRecord(pkg).whitelisted);
 
         store.setCategory(pkg, AppClassificationStore.Category.SYSTEM);
-        assertTrue(store.getRecord(pkg).checked);
+        assertTrue(store.getRecord(pkg).whitelisted);
 
         assertTrue(store.computeWhitelist().contains(pkg));
     }

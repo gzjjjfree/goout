@@ -26,8 +26,8 @@ import java.util.Set;
  * <p>覆盖场景：
  * <ul>
  *   <li>分类互斥：一个应用同一时刻只属于一个分类</li>
- *   <li>白名单语义：仅二/三/四栏 checked=true 的并集；UNCLASSIFIED 永不进白名单</li>
- *   <li>移回总览自动清除勾选</li>
+ *   <li>白名单语义：所有 whitelisted=true 的应用包名并集（独立于分类，任何移动都不清除）</li>
+ *   <li>勾选（checked）只是临时选中状态，不等于白名单</li>
  *   <li>卸载清理：pruneMissingApps 删除残留记录</li>
  *   <li>新安装应用自动登记（syncAfterScan）</li>
  *   <li>持久化：进程重启后状态不丢失（通过重新读取 SharedPreferences 验证）</li>
@@ -80,48 +80,53 @@ public class AppClassificationStoreTest {
     }
 
     @Test
-    public void testMoveToOverviewClearsChecked() {
+    public void testMoveToOverviewPreservesCheckedAndWhitelisted() {
         store.setCategory("com.example.app", AppClassificationStore.Category.SYSTEM);
         store.setChecked("com.example.app", true);
+        store.setWhitelisted("com.example.app", true);
 
-        // 移回总览：清除勾选
+        // 移回总览：只改变分类，保留 checked 与 whitelisted
         store.setCategory("com.example.app", AppClassificationStore.Category.UNCLASSIFIED);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.example.app");
         assertEquals(AppClassificationStore.Category.UNCLASSIFIED, rec.category);
-        assertFalse(rec.checked);
+        assertTrue("移回总览后 checked 必须保留", rec.checked);
+        assertTrue("移回总览后 whitelisted 必须保留（白名单独立于分类）", rec.whitelisted);
+        assertTrue("移回总览后应用必须仍在白名单中", store.computeWhitelist().contains("com.example.app"));
     }
 
     @Test
     public void testWhitelistComputation() {
-        // 二栏勾选
+        // 白名单 = 所有 whitelisted=true 的应用包名并集（独立于分类）
         store.setCategory("com.a", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.a", true);
-        // 二栏未勾选
+        store.setWhitelisted("com.a", true);
+        // 未加入白名单
         store.setCategory("com.b", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.b", false);
-        // 三栏勾选（语义：勾选=放行，进白名单）
+        // 三栏加入白名单
         store.setCategory("com.c", AppClassificationStore.Category.NEVER_PROXY);
-        store.setChecked("com.c", true);
-        // 四栏勾选
+        store.setWhitelisted("com.c", true);
+        // 四栏加入白名单
         store.setCategory("com.d", AppClassificationStore.Category.SYSTEM);
-        store.setChecked("com.d", true);
-        // 总览栏（即使 checked=true 也不应进白名单——防御性测试）
+        store.setWhitelisted("com.d", true);
+        // 总览栏加入白名单（白名单独立于分类，总览栏应用也可进白名单）
         store.setCategory("com.e", AppClassificationStore.Category.UNCLASSIFIED);
+        store.setWhitelisted("com.e", true);
 
         Set<String> whitelist = store.computeWhitelist();
-        assertEquals(3, whitelist.size());
+        assertEquals(4, whitelist.size());
         assertTrue(whitelist.contains("com.a"));
         assertTrue(whitelist.contains("com.c"));
         assertTrue(whitelist.contains("com.d"));
+        assertTrue(whitelist.contains("com.e"));
         assertFalse(whitelist.contains("com.b"));
-        assertFalse(whitelist.contains("com.e"));
     }
 
     @Test
-    public void testUncheckedAppsNotInWhitelist() {
+    public void testCheckedDoesNotAffectWhitelist() {
+        // checked 只是临时选中状态，不等于白名单
         store.setCategory("com.x", AppClassificationStore.Category.MAYBE_PROXY);
-        // 不设置 checked（默认 false）
+        store.setChecked("com.x", true);
+        // 不设置 whitelisted（默认 false）
 
         Set<String> whitelist = store.computeWhitelist();
         assertTrue(whitelist.isEmpty());
@@ -164,6 +169,7 @@ public class AppClassificationStoreTest {
     public void testPersistenceAcrossRestarts() {
         store.setCategory("com.persist", AppClassificationStore.Category.NEVER_PROXY);
         store.setChecked("com.persist", true);
+        store.setWhitelisted("com.persist", true);
 
         // 模拟进程重启：获取新的 store 实例（单例，但 SharedPreferences 已持久化）
         // 注意：单例模式下 cache 仍内存活；这里验证 SharedPreferences 中的 JSON 正确
@@ -172,6 +178,7 @@ public class AppClassificationStoreTest {
         assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
         assertTrue(rec.checked);
+        assertTrue("whitelisted 必须持久化", rec.whitelisted);
     }
 
     @Test
@@ -191,11 +198,22 @@ public class AppClassificationStoreTest {
         // 未参与批量的应用保持原分类
         assertEquals(AppClassificationStore.Category.UNCLASSIFIED, store.getRecord("com.a3").category);
 
-        // 批量勾选
+        // 批量勾选（checked 只是临时选中状态，不影响白名单）
         Map<String, Boolean> checks = new java.util.HashMap<>();
         checks.put("com.a1", true);
         checks.put("com.a2", true);
         store.setCheckedBatch(checks);
+
+        assertTrue(store.getRecord("com.a1").checked);
+        assertTrue(store.getRecord("com.a2").checked);
+        // checked 不影响白名单
+        assertTrue(store.computeWhitelist().isEmpty());
+
+        // 批量设置白名单
+        Map<String, Boolean> whitelists = new java.util.HashMap<>();
+        whitelists.put("com.a1", true);
+        whitelists.put("com.a2", true);
+        store.setWhitelistedBatch(whitelists);
 
         Set<String> whitelist = store.computeWhitelist();
         assertEquals(2, whitelist.size());
@@ -204,12 +222,13 @@ public class AppClassificationStoreTest {
     }
 
     @Test
-    public void testSetCheckedOnUnclassifiedIsIgnored() {
+    public void testSetCheckedOnUnclassifiedIsAllowed() {
+        // 总览栏（UNCLASSIFIED）应用也允许勾选（checked 是每栏独立的临时选中状态）
         store.setCategory("com.unc", AppClassificationStore.Category.UNCLASSIFIED);
         store.setChecked("com.unc", true);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.unc");
-        assertFalse(rec.checked); // 未分类应用不允许勾选
+        assertTrue(rec.checked);
     }
 
     @Test
@@ -224,10 +243,10 @@ public class AppClassificationStoreTest {
     // ------------------------------------------------------------------
 
     @Test
-    public void testCheckedStatePreservedWhenMovingBetweenCategories() {
-        // 缺陷回归：已勾选应用被移动到其它分类栏后，白名单状态必须保留
+    public void testWhitelistedStatePreservedWhenMovingBetweenCategories() {
+        // 缺陷回归：已加入白名单的应用被移动到其它分类栏后，白名单状态必须保留
         store.setCategory("com.move", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.move", true);
+        store.setWhitelisted("com.move", true);
         assertTrue(store.computeWhitelist().contains("com.move"));
 
         // 移动到另一分类栏（MAYBE_PROXY → NEVER_PROXY）
@@ -235,35 +254,35 @@ public class AppClassificationStoreTest {
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.move");
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
-        assertTrue("移动分类后 checked 必须保留（白名单持久化）", rec.checked);
+        assertTrue("移动分类后 whitelisted 必须保留（白名单独立于分类）", rec.whitelisted);
         assertTrue("移动分类后应用必须仍在白名单中", store.computeWhitelist().contains("com.move"));
     }
 
     @Test
-    public void testCheckedStatePreservedAcrossBatchMove() {
-        // 缺陷回归：批量移动（总览分流/栏间移动）时 checked 状态必须保留
+    public void testWhitelistedStatePreservedAcrossBatchMove() {
+        // 缺陷回归：批量移动（总览分流/栏间移动）时 whitelisted 状态必须保留
         store.setCategory("com.b1", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.b1", true);
+        store.setWhitelisted("com.b1", true);
         store.setCategory("com.b2", AppClassificationStore.Category.SYSTEM);
-        store.setChecked("com.b2", true);
+        store.setWhitelisted("com.b2", true);
 
         Map<String, AppClassificationStore.Category> assignments = new java.util.HashMap<>();
         assignments.put("com.b1", AppClassificationStore.Category.NEVER_PROXY);
         assignments.put("com.b2", AppClassificationStore.Category.MAYBE_PROXY);
         store.setCategoryBatch(assignments);
 
-        assertTrue(store.getRecord("com.b1").checked);
-        assertTrue(store.getRecord("com.b2").checked);
+        assertTrue(store.getRecord("com.b1").whitelisted);
+        assertTrue(store.getRecord("com.b2").whitelisted);
         Set<String> whitelist = store.computeWhitelist();
         assertTrue(whitelist.contains("com.b1"));
         assertTrue(whitelist.contains("com.b2"));
     }
 
     @Test
-    public void testCheckedStatePreservedAfterScanResync() {
-        // 缺陷回归：扫描重同步（syncAfterScan）不得清除已勾选应用的白名单状态
+    public void testWhitelistedStatePreservedAfterScanResync() {
+        // 缺陷回归：扫描重同步（syncAfterScan）不得清除已加入白名单的应用状态
         store.setCategory("com.scan", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.scan", true);
+        store.setWhitelisted("com.scan", true);
 
         Set<String> installed = new HashSet<>(Arrays.asList("com.scan"));
         Set<String> systemPkgs = new HashSet<>();
@@ -272,18 +291,33 @@ public class AppClassificationStoreTest {
         AppClassificationStore.AppRecord rec = store.getRecord("com.scan");
         assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.MAYBE_PROXY, rec.category);
-        assertTrue("扫描重同步后 checked 必须保留", rec.checked);
+        assertTrue("扫描重同步后 whitelisted 必须保留", rec.whitelisted);
         assertTrue(store.computeWhitelist().contains("com.scan"));
     }
 
     @Test
     public void testUncheckedStateNotForcedByMove() {
-        // 反向验证：未勾选应用移动分类后仍保持未勾选（移动不应改变勾选状态）
+        // 反向验证：未加入白名单的应用移动分类后仍保持未加入（移动不应改变白名单状态）
         store.setCategory("com.unchecked", AppClassificationStore.Category.MAYBE_PROXY);
-        // 不勾选
+        // 不加入白名单
         store.setCategory("com.unchecked", AppClassificationStore.Category.NEVER_PROXY);
 
-        assertFalse(store.getRecord("com.unchecked").checked);
+        assertFalse(store.getRecord("com.unchecked").whitelisted);
         assertFalse(store.computeWhitelist().contains("com.unchecked"));
+    }
+
+    @Test
+    public void testSetWhitelistedBatchRemovesWhitelist() {
+        // 「应用白名单」按钮语义：未勾选的应用取消白名单
+        store.setCategory("com.w1", AppClassificationStore.Category.MAYBE_PROXY);
+        store.setWhitelisted("com.w1", true);
+        assertTrue(store.computeWhitelist().contains("com.w1"));
+
+        Map<String, Boolean> whitelists = new java.util.HashMap<>();
+        whitelists.put("com.w1", false);
+        store.setWhitelistedBatch(whitelists);
+
+        assertFalse(store.getRecord("com.w1").whitelisted);
+        assertFalse(store.computeWhitelist().contains("com.w1"));
     }
 }
