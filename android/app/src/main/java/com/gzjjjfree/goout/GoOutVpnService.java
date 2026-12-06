@@ -54,7 +54,12 @@ public class GoOutVpnService extends VpnService {
     /**
      * 设置需要进入代理（VPN）的 APP 包名列表（例如 "com.tencent.mm"）。
      * 只有列表中的应用流量才会经过 TUN 接口（tun2socks/v2ray），
-     * 其余应用流量绕过 VPN 直连。列表为空时表示代理全部应用。
+     * 其余应用流量绕过 VPN 直连。
+     *
+     * 注意：列表为空时表示代理全部应用（全局代理模式）。
+     * 这是由 AppClassificationStore 的全局代理开关控制的：
+     * - 全局代理开启：白名单为空，代理所有应用
+     * - 全局代理关闭：白名单为勾选的应用包名列表
      */
     public static void setProxyApps(List<String> packageNames) {
         if (packageNames == null || packageNames.isEmpty()) {

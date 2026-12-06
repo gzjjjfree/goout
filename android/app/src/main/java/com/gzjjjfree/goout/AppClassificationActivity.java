@@ -320,12 +320,12 @@ public class AppClassificationActivity extends Activity
         if (index < 0 || index >= TAB_COUNT || index == currentTab) {
             return;
         }
-        // 保存旧栏滚动位置
-        if (listViews[currentTab] != null) {
+        // 保存旧栏滚动位置（仅当 currentTab 有效时）
+        if (currentTab >= 0 && currentTab < TAB_COUNT && listViews[currentTab] != null) {
             tabScrollPositions[currentTab] = listViews[currentTab].getFirstVisiblePosition();
         }
-        // 隐藏旧栏、显示新栏
-        if (tabContents[currentTab] != null) {
+        // 隐藏旧栏、显示新栏（仅当 currentTab 有效时）
+        if (currentTab >= 0 && currentTab < TAB_COUNT && tabContents[currentTab] != null) {
             tabContents[currentTab].setVisibility(View.GONE);
         }
         currentTab = index;
@@ -504,11 +504,24 @@ public class AppClassificationActivity extends Activity
         bar.setBackgroundColor(Color.WHITE);
         bar.setElevation(dp(4));
 
-        // 第一行：选择信息 + 全选/反选
+        // 第一行：全局代理开关 + 选择信息 + 全选/反选
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
         row1.setPadding(dp(12), dp(6), dp(12), dp(2));
+
+        // 全局代理复选框
+        CheckBox cbGlobalProxy = new CheckBox(this);
+        cbGlobalProxy.setText("全局代理");
+        cbGlobalProxy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        cbGlobalProxy.setTextColor(Color.parseColor("#212121"));
+        cbGlobalProxy.setChecked(viewModel.isGlobalProxyEnabled());
+        cbGlobalProxy.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            viewModel.setGlobalProxyEnabled(isChecked);
+            updateSelectionUi();
+        });
+        row1.addView(cbGlobalProxy, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         selectionInfo = new TextView(this);
         selectionInfo.setText("未选择应用");
@@ -518,6 +531,7 @@ public class AppClassificationActivity extends Activity
         // 选择信息可能包含长包名列表：单行省略号截断，禁止撑宽底部操作栏。
         selectionInfo.setSingleLine(true);
         selectionInfo.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        selectionInfo.setPadding(dp(8), 0, 0, 0);
         row1.addView(selectionInfo);
 
         btnSelectAll = makeSmallButton("全选");
@@ -802,7 +816,11 @@ public class AppClassificationActivity extends Activity
 
     private void onApplyWhitelist() {
         List<String> whitelist = viewModel.applyWhitelist();
-        showToast("白名单已应用（" + whitelist.size() + " 个应用）");
+        if (viewModel.isGlobalProxyEnabled()) {
+            showToast("全局代理已应用（所有应用都将走代理）");
+        } else {
+            showToast("白名单已应用（" + whitelist.size() + " 个应用）");
+        }
     }
 
     private void showLongPressMenu(int tabIndex, int position) {
@@ -919,7 +937,15 @@ public class AppClassificationActivity extends Activity
 
     private void updateSelectionUi() {
         Set<String> sel = viewModel.getSelection();
-        if (currentTab == TAB_OVERVIEW) {
+        boolean globalProxy = viewModel.isGlobalProxyEnabled();
+        
+        if (globalProxy) {
+            // 全局代理模式：显示提示信息
+            selectionInfo.setText("全局代理模式：所有应用都将走代理");
+            btnMoveToMaybe.setEnabled(false);
+            btnMoveToNever.setEnabled(false);
+            btnMoveToOverview.setEnabled(false);
+        } else if (currentTab == TAB_OVERVIEW) {
             selectionInfo.setText(sel.isEmpty() ? "未选择应用" : "已选择 " + sel.size() + " 个应用");
             btnMoveToMaybe.setEnabled(!sel.isEmpty());
             btnMoveToNever.setEnabled(!sel.isEmpty());

@@ -114,6 +114,7 @@ public final class AppClassificationStore {
 
     private static final String PREFS_NAME = "goout_app_classification";
     private static final String KEY_DATA = "classification_data";
+    private static final String KEY_GLOBAL_PROXY = "global_proxy_enabled";
     private static final int DATA_VERSION = 1;
 
     private static final Object LOCK = new Object();
@@ -123,6 +124,8 @@ public final class AppClassificationStore {
     // 内存缓存：包名 -> 记录。避免每次读取都解析 JSON。
     private final Map<String, AppRecord> cache = new HashMap<>();
     private boolean cacheLoaded = false;
+    // 全局代理开关：true = 全局代理（白名单为空），false = 白名单模式（只代理勾选的应用）
+    private boolean globalProxyEnabled = false;
 
     private AppClassificationStore(Context context) {
         Context appContext = context.getApplicationContext();
@@ -170,12 +173,17 @@ public final class AppClassificationStore {
 
     /**
      * 计算最终生效的代理白名单：
-     * 三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）中所有 checked=true 的包名并集。
+     * - 如果全局代理开关开启（globalProxyEnabled=true），返回空集合（表示代理所有应用）
+     * - 否则，返回三个分类栏（MAYBE_PROXY / NEVER_PROXY / SYSTEM）中所有 checked=true 的包名并集
      * UNCLASSIFIED 的应用永远不进白名单。
      */
     public Set<String> computeWhitelist() {
         ensureLoaded();
         synchronized (LOCK) {
+            // 全局代理模式：返回空集合，表示代理所有应用
+            if (globalProxyEnabled) {
+                return Collections.emptySet();
+            }
             Set<String> whitelist = new HashSet<>();
             for (Map.Entry<String, AppRecord> e : cache.entrySet()) {
                 AppRecord r = e.getValue();
@@ -374,6 +382,34 @@ public final class AppClassificationStore {
     }
 
     // ------------------------------------------------------------------
+    // 全局代理设置
+    // ------------------------------------------------------------------
+
+    /**
+     * 获取全局代理开关状态。
+     * true = 全局代理（白名单为空，代理所有应用）
+     * false = 白名单模式（只代理勾选的应用）
+     */
+    public boolean isGlobalProxyEnabled() {
+        ensureLoaded();
+        synchronized (LOCK) {
+            return globalProxyEnabled;
+        }
+    }
+
+    /**
+     * 设置全局代理开关状态。
+     * @param enabled true = 全局代理，false = 白名单模式
+     */
+    public void setGlobalProxyEnabled(boolean enabled) {
+        synchronized (LOCK) {
+            ensureLoaded();
+            this.globalProxyEnabled = enabled;
+            prefs.edit().putBoolean(KEY_GLOBAL_PROXY, enabled).apply();
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 内部
     // ------------------------------------------------------------------
 
@@ -386,6 +422,8 @@ public final class AppClassificationStore {
                 return;
             }
             cache.clear();
+            // 加载全局代理设置
+            globalProxyEnabled = prefs.getBoolean(KEY_GLOBAL_PROXY, false);
             String raw = prefs.getString(KEY_DATA, null);
             if (raw != null) {
                 try {

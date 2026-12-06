@@ -394,6 +394,8 @@ public final class AppClassificationViewModel {
     /**
      * 计算当前白名单并同步到代理层（Go 侧 SetProxyApps）。
      * 由 UI 层在"应用变更"时调用；返回白名单列表供日志/调试。
+     *
+     * 注意：如果全局代理开关开启，白名单为空列表（表示代理所有应用）。
      */
     public List<String> applyWhitelist() {
         UiState s = lastState;
@@ -401,6 +403,23 @@ public final class AppClassificationViewModel {
         // 通过 JNI 桥接把白名单推送到 Go 侧（见 GoOutVpnService.setProxyApps）
         GoOutVpnService.setProxyApps(whitelist);
         return whitelist;
+    }
+
+    /**
+     * 获取全局代理开关状态。
+     * @return true = 全局代理（白名单为空），false = 白名单模式
+     */
+    public boolean isGlobalProxyEnabled() {
+        return store.isGlobalProxyEnabled();
+    }
+
+    /**
+     * 设置全局代理开关状态。
+     * @param enabled true = 全局代理，false = 白名单模式
+     */
+    public void setGlobalProxyEnabled(boolean enabled) {
+        store.setGlobalProxyEnabled(enabled);
+        recomputeAndEmit();
     }
 
     private boolean isCheckedInState(UiState s, String packageName) {
