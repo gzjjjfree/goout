@@ -44,12 +44,14 @@ import java.util.Set;
  * 底部 2dp 蓝色指示条），点击标签时下方内容区只显示该栏的应用列表，
  * 其余栏隐藏（VISIBLE/GONE 切换，各栏 View 常驻内容容器，
  * 因此搜索词、列表数据与滚动位置在切换后自然保留）。
+ * 分流按钮（→ 代理 / → 不代理 / → 总览）悬浮在列表框内部右上角，
+ * 不随列表滚动，也不与列表并列占用宽度。
  *
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
  *   <li><b>总览</b>：所有尚未归类的普通应用（系统应用不在此栏）。核心职责是分流：
- *       用户勾选后通过列表右侧的固定按钮（→ 代理 / → 不代理）把应用分配到
- *       第二栏或第三栏；分配后从本栏移出。分类栏右侧另有「→ 总览」按钮可移回。</li>
+ *       用户勾选后通过列表框内悬浮的按钮（→ 代理 / → 不代理）把应用分配到
+ *       第二栏或第三栏；分配后从本栏移出。分类栏列表框内另有悬浮的「→ 总览」按钮可移回。</li>
  *   <li><b>可能会进入代理</b>：勾选机制，勾选即进入代理白名单。</li>
  *   <li><b>不可能进入代理</b>：勾选机制。⚠ 语义澄清：本栏名称表达的是"用户判断该应用
  *       不需要/不应该走代理"，但勾选行为与第二栏一致——<b>勾选即进入白名单</b>。
@@ -145,12 +147,12 @@ public class AppClassificationActivity extends Activity
     private Button btnInvertSelect;
     private Button btnApplyWhitelist;
 
-    // 右侧固定分流按钮（总览栏：→ 代理 / → 不代理；分类栏：→ 总览）
+    // 悬浮分流按钮（总览栏：→ 代理 / → 不代理；分类栏：→ 总览），
+    // 悬浮在列表容器（FrameLayout）内部右上角，不随列表滚动，也不与列表并列占宽。
     private Button[] sideButtons = new Button[TAB_COUNT];
-    /** 总览栏有两个侧边按钮（→ 代理 / → 不代理），禁用状态需同时更新。 */
+    /** 总览栏有两个悬浮按钮（→ 代理 / → 不代理），禁用状态需同时更新。 */
     private Button[] overviewSideButtons = new Button[0];
     private LinearLayout[] sideButtonColumns = new LinearLayout[TAB_COUNT];
-    private LinearLayout[] tabContentRows = new LinearLayout[TAB_COUNT];
     private boolean narrowLayout = false;
     private int narrowThresholdPx = 0;
 
@@ -366,6 +368,17 @@ public class AppClassificationActivity extends Activity
         });
         snackbar.addView(snackbarUndo);
 
+        // 修复：snackbar 初始必须整体隐藏。
+        // 问题根因：snackbar 初始 alpha=1 且无 translationY，而 snackbarContainer
+        // 以 WRAP_CONTENT 高度贴在 contentRoot 底部（Gravity.BOTTOM），
+        // 冷启动时 snackbar 虽无文字（高度≈padding 20dp），但深色背景 #323232
+        // 宽度 MATCH_PARENT 直达两侧屏幕边沿，恰好遮挡底部操作栏中
+        // 「应用白名单」按钮（高 40dp）的大部分区域，呈现为一长条黑色方块。
+        // 只有当 showSnackbar() 被调用（如"已移动 N 个应用"）时 alpha 动画
+        // 才触发重绘，按钮才"看起来"恢复正常显示。
+        snackbar.setAlpha(0f);
+        snackbar.setVisibility(View.INVISIBLE);
+
         // 把 snackbar 加到内容层之上（用 FrameLayout 包裹 root）
         FrameLayout contentRoot = new FrameLayout(this);
         contentRoot.addView(root, new FrameLayout.LayoutParams(
@@ -489,7 +502,7 @@ public class AppClassificationActivity extends Activity
         }
     }
 
-    /** 第一栏：总览（带分流操作提示 + 右侧固定分流按钮）。 */
+    /** 第一栏：总览（带分流操作提示 + 悬浮在列表框内的分流按钮）。 */
     private View buildOverviewTab() {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -498,22 +511,18 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("勾选应用后，用右侧按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
+        hint.setText("勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
         container.addView(hint, lpMatchWrap());
 
-        // 内容行：左侧列表（可滚动）+ 右侧固定按钮列（不随列表滚动）
-        LinearLayout contentRow = new LinearLayout(this);
-        contentRow.setOrientation(LinearLayout.HORIZONTAL);
-        contentRow.setLayoutParams(new LinearLayout.LayoutParams(
+        // 内容区：列表占满剩余空间，分流按钮悬浮在列表框内部右上角
+        FrameLayout contentFrame = new FrameLayout(this);
+        contentFrame.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        tabContentRows[TAB_OVERVIEW] = contentRow;
 
         FrameLayout listContainer = new FrameLayout(this);
-        listContainer.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         ListViewEx listView = new ListViewEx(this);
         adapters[TAB_OVERVIEW] = new AppListAdapter(this, TAB_OVERVIEW);
@@ -530,15 +539,15 @@ public class AppClassificationActivity extends Activity
         emptyStates[TAB_OVERVIEW] = buildEmptyState("暂无未分类应用", "所有普通应用都已完成归类");
         listContainer.addView(emptyStates[TAB_OVERVIEW], matchParent());
 
-        contentRow.addView(listContainer);
+        contentFrame.addView(listContainer, matchParent());
 
-        // 右侧固定按钮列：→ 代理 / → 不代理（竖向排列，位置固定）
+        // 悬浮按钮列：→ 代理 / → 不代理（竖向排列，悬浮在列表框内右上角，
+        // 不随列表滚动，也不与列表并列占用宽度）。
         // 文案通过字符串常量统一维护（见类顶部 SIDE_BTN_* 常量），
         // 不硬编码在布局代码中；contentDescription 同步设置，供 TalkBack 朗读。
         LinearLayout sideColumn = new LinearLayout(this);
         sideColumn.setOrientation(LinearLayout.VERTICAL);
         sideColumn.setGravity(Gravity.TOP | Gravity.END);
-        sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
         sideButtonColumns[TAB_OVERVIEW] = sideColumn;
 
         Button btnMaybe = makeSideButton(SIDE_BTN_MOVE_TO_PROXY, Color.parseColor("#9C6ADE"));
@@ -552,15 +561,17 @@ public class AppClassificationActivity extends Activity
         btnNever.setOnClickListener(v -> onMoveSelection(AppClassificationStore.Category.NEVER_PROXY));
         sideColumn.addView(btnNever, sideBtnLp());
 
-        // 记录总览栏的两个侧边按钮，禁用状态需同时更新
+        // 记录总览栏的两个悬浮按钮，禁用状态需同时更新
         overviewSideButtons = new Button[]{btnMaybe, btnNever};
 
-        contentRow.addView(sideColumn);
-        container.addView(contentRow);
+        // 悬浮在列表框内部右上角（FrameLayout 子 View 叠加定位）
+        contentFrame.addView(sideColumn, floatingSideColumnLp());
+
+        container.addView(contentFrame);
         return container;
     }
 
-    /** 第二/三/四栏：分类列表（勾选机制 + 右侧固定「→ 总览」按钮）。 */
+    /** 第二/三/四栏：分类列表（勾选机制 + 悬浮在列表框内的「→ 总览」按钮）。 */
     private View buildCategoryTab(int tabIndex) {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -582,16 +593,12 @@ public class AppClassificationActivity extends Activity
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
         container.addView(hint, lpMatchWrap());
 
-        // 内容行：左侧列表（可滚动）+ 右侧固定按钮列（不随列表滚动）
-        LinearLayout contentRow = new LinearLayout(this);
-        contentRow.setOrientation(LinearLayout.HORIZONTAL);
-        contentRow.setLayoutParams(new LinearLayout.LayoutParams(
+        // 内容区：列表占满剩余空间，「→ 总览」按钮悬浮在列表框内部右上角
+        FrameLayout contentFrame = new FrameLayout(this);
+        contentFrame.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        tabContentRows[tabIndex] = contentRow;
 
         FrameLayout listContainer = new FrameLayout(this);
-        listContainer.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         ListViewEx listView = new ListViewEx(this);
         adapters[tabIndex] = new AppListAdapter(this, tabIndex);
@@ -611,13 +618,13 @@ public class AppClassificationActivity extends Activity
         emptyStates[tabIndex] = buildEmptyState(emptyTitle, emptyDesc);
         listContainer.addView(emptyStates[tabIndex], matchParent());
 
-        contentRow.addView(listContainer);
+        contentFrame.addView(listContainer, matchParent());
 
-        // 右侧固定按钮列：→ 总览（把本栏应用移回总览）
+        // 悬浮按钮列：→ 总览（把本栏应用移回总览），悬浮在列表框内右上角，
+        // 不随列表滚动，也不与列表并列占用宽度。
         LinearLayout sideColumn = new LinearLayout(this);
         sideColumn.setOrientation(LinearLayout.VERTICAL);
         sideColumn.setGravity(Gravity.TOP | Gravity.END);
-        sideColumn.setPadding(dp(4), dp(8), dp(8), dp(8));
         sideButtonColumns[tabIndex] = sideColumn;
 
         Button btnBack = makeSideButton(SIDE_BTN_MOVE_TO_OVERVIEW, Color.parseColor("#757575"));
@@ -626,8 +633,10 @@ public class AppClassificationActivity extends Activity
         sideButtons[tabIndex] = btnBack;
         sideColumn.addView(btnBack, sideBtnLp());
 
-        contentRow.addView(sideColumn);
-        container.addView(contentRow);
+        // 悬浮在列表框内部右上角（FrameLayout 子 View 叠加定位）
+        contentFrame.addView(sideColumn, floatingSideColumnLp());
+
+        container.addView(contentFrame);
         return container;
     }
 
@@ -732,7 +741,7 @@ public class AppClassificationActivity extends Activity
 
         bar.addView(row1, lpMatchWrap());
 
-        // 第二行：分流操作按钮（仅保留「应用白名单」；分流按钮已移至各栏右侧固定区域）
+        // 第二行：分流操作按钮（仅保留「应用白名单」；分流按钮悬浮在各栏列表框内右上角）
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setPadding(dp(12), dp(2), dp(12), dp(8));
@@ -807,7 +816,7 @@ public class AppClassificationActivity extends Activity
     }
 
     /**
-     * 创建右侧固定分流按钮（胶囊形，固定宽度，文案不换行）。
+     * 创建悬浮分流按钮（胶囊形，固定宽度，文案不换行）。
      * 颜色通过 GradientDrawable 设置，禁用/启用状态由 updateSideButtonState() 切换背景色。
      */
     private Button makeSideButton(String text, int color) {
@@ -838,7 +847,7 @@ public class AppClassificationActivity extends Activity
         return b;
     }
 
-    /** 右侧固定按钮的布局参数：固定宽度 88dp、高度 40dp、按钮间距 8dp。 */
+    /** 悬浮按钮的布局参数：固定宽度 88dp、高度 40dp、按钮间距 8dp。 */
     private LinearLayout.LayoutParams sideBtnLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 dp(88), dp(40));
@@ -847,9 +856,22 @@ public class AppClassificationActivity extends Activity
     }
 
     /**
-     * 窄屏（<360dp）适配：把各栏的右侧竖排按钮列改为列表下方横排。
-     * 通过切换 contentRow 的方向与按钮列的 LayoutParams 实现，
-     * 按钮本身不重建，仅改变容器布局与按钮的 LayoutParams。
+     * 悬浮按钮列在列表容器（FrameLayout）内的布局参数：
+     * 悬浮于列表框内部右上角，不随列表滚动，也不与列表并列占用宽度。
+     */
+    private FrameLayout.LayoutParams floatingSideColumnLp() {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.rightMargin = dp(8);
+        lp.topMargin = dp(8);
+        return lp;
+    }
+
+    /**
+     * 窄屏（<360dp）适配：悬浮按钮列改为横向排列（按钮等宽均分），
+     * 仍然悬浮在列表框内部右上角。按钮本身不重建，仅改变
+     * 按钮列的方向与按钮的 LayoutParams。
      */
     private void applyNarrowLayoutIfNeeded() {
         boolean narrow = getResources().getDisplayMetrics().widthPixels < narrowThresholdPx;
@@ -858,32 +880,19 @@ public class AppClassificationActivity extends Activity
         }
         narrowLayout = narrow;
         for (int i = 0; i < TAB_COUNT; i++) {
-            LinearLayout row = tabContentRows[i];
             LinearLayout col = sideButtonColumns[i];
-            if (row == null || col == null) {
+            if (col == null) {
                 continue;
             }
-            row.setOrientation(narrow ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-            // 移除按钮列，按新模式重新加入
-            row.removeView(col);
             if (narrow) {
-                // 窄屏：按钮列横排在列表下方，按钮等宽均分
-                LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                colLp.setMargins(0, dp(4), 0, dp(4));
-                row.addView(col, colLp);
+                // 窄屏：悬浮按钮列横排，按钮等宽均分
                 col.setOrientation(LinearLayout.HORIZONTAL);
-                col.setGravity(Gravity.CENTER_HORIZONTAL);
-                col.setPadding(dp(8), dp(4), dp(8), dp(4));
+                col.setGravity(Gravity.END);
                 applySideButtonLayouts(col, true);
             } else {
-                // 宽屏：按钮列竖排在列表右侧，按钮固定宽度
-                LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                row.addView(col, colLp);
+                // 宽屏：悬浮按钮列竖排，按钮固定宽度
                 col.setOrientation(LinearLayout.VERTICAL);
                 col.setGravity(Gravity.TOP | Gravity.END);
-                col.setPadding(dp(4), dp(8), dp(8), dp(8));
                 applySideButtonLayouts(col, false);
             }
         }
@@ -903,7 +912,7 @@ public class AppClassificationActivity extends Activity
             View child = col.getChildAt(j);
             LinearLayout.LayoutParams lp;
             if (narrow) {
-                lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                lp = new LinearLayout.LayoutParams(dp(88), dp(40));
                 lp.setMargins(dp(4), 0, dp(4), 0);
             } else {
                 lp = sideBtnLp();
@@ -913,7 +922,7 @@ public class AppClassificationActivity extends Activity
     }
 
     /**
-     * 更新某个栏的右侧分流按钮的完整状态（启用/禁用 + 选中/未选中）。
+     * 更新某个栏的悬浮分流按钮的完整状态（启用/禁用 + 选中/未选中）。
      *
      * <p>状态语义：
      * <ul>
@@ -1493,13 +1502,13 @@ public class AppClassificationActivity extends Activity
             selectionInfo.setText("当前栏勾选即进入白名单");
         }
 
-        // 刷新各栏右侧固定分流按钮的启用/禁用 + 选中/未选中状态
+        // 刷新各栏悬浮分流按钮的启用/禁用 + 选中/未选中状态
         for (int i = 0; i < TAB_COUNT; i++) {
             updateSideButtonState(i);
         }
     }
 
-    /** 判断某个栏的右侧分流按钮当前是否可用。 */
+    /** 判断某个栏的悬浮分流按钮当前是否可用。 */
     private boolean isSideButtonEnabled(int tabIndex) {
         if (viewModel.isGlobalProxyEnabled()) {
             return false;
@@ -1530,6 +1539,8 @@ public class AppClassificationActivity extends Activity
         } else {
             snackbarUndo.setVisibility(View.GONE);
         }
+        // 先恢复可见（初始为 INVISIBLE，见 buildUi 中的修复注释），再播放淡入动画
+        snackbar.setVisibility(View.VISIBLE);
         snackbar.setAlpha(0f);
         snackbar.setTranslationY(dp(20));
         snackbar.animate().alpha(1f).translationY(0).setDuration(200).start();
@@ -1541,6 +1552,9 @@ public class AppClassificationActivity extends Activity
     private void dismissSnackbar() {
         snackbar.animate().alpha(0f).translationY(dp(20)).setDuration(200).withEndAction(() -> {
             snackbarUndo.setVisibility(View.GONE);
+            // 动画结束后整体隐藏，避免透明但占位的 snackbar 容器
+            // 继续遮挡底部操作栏（「应用白名单」按钮区域）。
+            snackbar.setVisibility(View.INVISIBLE);
         }).start();
     }
 
