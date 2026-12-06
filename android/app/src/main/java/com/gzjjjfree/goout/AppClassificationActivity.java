@@ -104,6 +104,9 @@ public class AppClassificationActivity extends Activity
     /** 分类栏固定按钮：把本栏应用移回总览。 */
     static final String SIDE_BTN_MOVE_TO_OVERVIEW = "→ 总览";
     static final String SIDE_BTN_MOVE_TO_OVERVIEW_DESC = "移回总览";
+    /** 系统应用栏固定按钮：把所有系统应用移回「系统应用」栏（恢复默认分类）。 */
+    static final String SIDE_BTN_RESET_SYSTEM = "恢复默认";
+    static final String SIDE_BTN_RESET_SYSTEM_DESC = "把所有系统应用移回系统应用栏";
     /** 顶部返回按钮的无障碍描述。 */
     static final String BACK_BUTTON_DESC = "返回上一级";
 
@@ -153,6 +156,8 @@ public class AppClassificationActivity extends Activity
     private Button[] sideButtons = new Button[TAB_COUNT];
     /** 总览栏有两个悬浮按钮（→ 代理 / → 不代理），禁用状态需同时更新。 */
     private Button[] overviewSideButtons = new Button[0];
+    /** 系统应用栏的「恢复默认」悬浮按钮（与「→ 总览」并列），禁用状态单独更新。 */
+    private Button resetDefaultButton;
     private LinearLayout[] sideButtonColumns = new LinearLayout[TAB_COUNT];
     private boolean narrowLayout = false;
     private int narrowThresholdPx = 0;
@@ -634,6 +639,15 @@ public class AppClassificationActivity extends Activity
         sideButtons[tabIndex] = btnBack;
         sideColumn.addView(btnBack, sideBtnLp());
 
+        // 系统应用栏额外提供「恢复默认」按钮：把所有系统应用移回「系统应用」栏。
+        if (tabIndex == TAB_SYSTEM) {
+            Button btnReset = makeSideButton(SIDE_BTN_RESET_SYSTEM, Color.parseColor("#00897B"));
+            btnReset.setContentDescription(SIDE_BTN_RESET_SYSTEM_DESC);
+            btnReset.setOnClickListener(v -> onResetSystemDefaults());
+            resetDefaultButton = btnReset;
+            sideColumn.addView(btnReset, sideBtnLp());
+        }
+
         // 悬浮在列表框内部右上角（FrameLayout 子 View 叠加定位）
         contentFrame.addView(sideColumn, floatingSideColumnLp());
 
@@ -950,6 +964,12 @@ public class AppClassificationActivity extends Activity
             return;
         }
         applySideButtonStyle(b, enabled, selected);
+        // 系统应用栏的「恢复默认」按钮：存在需要恢复的系统应用时才可用
+        if (tabIndex == TAB_SYSTEM && resetDefaultButton != null) {
+            boolean resetEnabled = !viewModel.isGlobalProxyEnabled()
+                    && viewModel.hasSystemAppsNeedingReset();
+            applySideButtonStyle(resetDefaultButton, resetEnabled, resetEnabled);
+        }
     }
 
     /**
@@ -1407,6 +1427,84 @@ public class AppClassificationActivity extends Activity
         });
     }
 
+    /**
+     * 「恢复默认」按钮：把所有系统应用移回「系统应用」栏。
+     *
+     * <p>判定依据为扫描缓存中 system=true 的应用集合；分类统一重置为 SYSTEM，
+     * 勾选状态保留。操作前弹确认对话框，操作后提供 Snackbar 撤销
+     * （恢复每个应用移动前的分类）。
+     */
+    private void onResetSystemDefaults() {
+        if (!viewModel.hasSystemAppsNeedingReset()) {
+            showToast("所有系统应用已在「系统应用」栏");
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("恢复默认")
+                .setMessage("把所有系统应用移回「系统应用」栏？勾选状态将保留。")
+                .setPositiveButton("恢复", (dialog, which) -> performResetSystemDefaults())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void performResetSystemDefaults() {
+        // 记录移动前每个系统应用的分类与勾选状态，用于撤销。
+        // 勾选状态必须一并记录：resetSystemAppsToDefault 内部走 assignToCategory，
+        // 若应用原分类是 UNCLASSIFIED（总览栏），移入 SYSTEM 时 checked 本就为 false，
+        // 但撤销移回 UNCLASSIFIED 时 Store 会清除 checked——因此撤销时必须显式还原勾选，
+        // 否则白名单状态在撤销后丢失（与 onMoveSelection/movePackagesToOverview 的撤销语义一致）。
+        final Map<String, AppClassificationStore.Category> oldCategories = new HashMap<>();
+        final Map<String, Boolean> oldChecked = new HashMap<>();
+        AppClassificationStore store = AppClassificationStore.getInstance(this);
+        // 收集所有 system=true 的应用包名（含已在系统应用栏的，撤销时统一还原）
+        List<String> systemPkgs = new ArrayList<>();
+        AppClassificationViewModel.UiState state = viewModel.getLastState();
+        if (state != null) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (AppClassificationViewModel.AppItem item : state.overview) {
+                if (item.system && seen.add(item.packageName)) {
+                    systemPkgs.add(item.packageName);
+                }
+            }
+        }
+        for (String pkg : systemPkgs) {
+            AppClassificationStore.AppRecord rec = store.getRecord(pkg);
+            oldCategories.put(pkg, rec != null ? rec.category : AppClassificationStore.Category.UNCLASSIFIED);
+            oldChecked.put(pkg, rec != null && rec.checked);
+        }
+
+        int moved = viewModel.resetSystemAppsToDefault();
+        if (moved <= 0) {
+            showToast("所有系统应用已在「系统应用」栏");
+            return;
+        }
+        updateSelectionUi();
+
+        final Map<String, AppClassificationStore.Category> snapshot = oldCategories;
+        final Map<String, Boolean> checkedSnapshot = oldChecked;
+        showSnackbar("已恢复 " + moved + " 个系统应用到「系统应用」栏", () -> {
+            // 撤销：把每个应用恢复到它移动前的分类
+            Map<AppClassificationStore.Category, List<String>> byOldCategory = new HashMap<>();
+            for (Map.Entry<String, AppClassificationStore.Category> e : snapshot.entrySet()) {
+                byOldCategory.computeIfAbsent(e.getValue(), k -> new ArrayList<>()).add(e.getKey());
+            }
+            for (Map.Entry<AppClassificationStore.Category, List<String>> e : byOldCategory.entrySet()) {
+                viewModel.assignToCategory(e.getValue(), e.getKey());
+            }
+            // 还原勾选状态（撤销移回 UNCLASSIFIED 时 Store 会清除 checked，必须显式还原）
+            Map<String, Boolean> restoreChecks = new HashMap<>();
+            for (String pkg : systemPkgs) {
+                Boolean wasChecked = checkedSnapshot.get(pkg);
+                if (wasChecked != null && wasChecked) {
+                    restoreChecks.put(pkg, true);
+                }
+            }
+            if (!restoreChecks.isEmpty()) {
+                viewModel.setCheckedBatch(new ArrayList<>(restoreChecks.keySet()), true);
+            }
+        });
+    }
+
     private void onApplyWhitelist() {
         List<String> whitelist = viewModel.applyWhitelist();
         if (viewModel.isGlobalProxyEnabled()) {
@@ -1446,8 +1544,24 @@ public class AppClassificationActivity extends Activity
                 }
             } else {
                 if (which == 0) {
+                    // 移回总览会清除勾选（白名单移除）。记录移动前的分类与勾选状态，
+                    // 以便 Snackbar 撤销时完整还原白名单（与 movePackagesToOverview 语义一致）。
+                    final Map<String, Boolean> oldChecked = new HashMap<>();
+                    final AppClassificationStore.Category oldCategory;
+                    AppClassificationStore store = AppClassificationStore.getInstance(this);
+                    AppClassificationStore.AppRecord rec = store.getRecord(item.packageName);
+                    oldChecked.put(item.packageName, rec != null && rec.checked);
+                    oldCategory = rec != null ? rec.category : AppClassificationStore.Category.UNCLASSIFIED;
+
                     viewModel.moveToOverview(Collections.singletonList(item.packageName));
-                    showSnackbar("已移回总览", null);
+                    showSnackbar("已移回总览", () -> {
+                        // 撤销：恢复旧分类 + 旧勾选状态（移回总览清除了 checked，必须显式还原）
+                        viewModel.assignToCategory(Collections.singletonList(item.packageName), oldCategory);
+                        Boolean wasChecked = oldChecked.get(item.packageName);
+                        if (wasChecked != null && wasChecked) {
+                            viewModel.setCheckedBatch(Collections.singletonList(item.packageName), true);
+                        }
+                    });
                 } else {
                     viewModel.toggleChecked(item.packageName);
                 }

@@ -337,9 +337,66 @@ public final class AppClassificationViewModel {
         recomputeAndEmit();
     }
 
-    /** 把应用移回总览栏（撤销分类）。 */
+    /**
+     * 把应用移回总览栏（撤销分类）。
+     *
+     * <p>白名单持久化语义：移回总览（UNCLASSIFIED）会清除 checked（白名单移除），
+     * 这是 Store 的既定语义。撤销操作必须同时恢复旧分类与旧 checked 状态，
+     * 否则撤销后白名单无法还原——调用方（UI 层）负责在撤销时显式恢复勾选。
+     */
     public void moveToOverview(List<String> packageNames) {
         assignToCategory(packageNames, AppClassificationStore.Category.UNCLASSIFIED);
+    }
+
+    /**
+     * 是否存在"需要恢复默认"的系统应用：
+     * 扫描缓存中 system=true 但当前分类不是 SYSTEM（或无记录）的应用。
+     * 用于 UI 层决定「恢复默认」按钮的启用/禁用状态。
+     */
+    public boolean hasSystemAppsNeedingReset() {
+        Map<String, AppScanner.AppEntry> info = appInfoCache;
+        if (info == null || info.isEmpty()) {
+            return false;
+        }
+        Map<String, AppClassificationStore.AppRecord> records = store.getAllRecords();
+        for (Map.Entry<String, AppScanner.AppEntry> e : info.entrySet()) {
+            if (e.getValue() == null || !e.getValue().system) {
+                continue;
+            }
+            AppClassificationStore.AppRecord rec = records.get(e.getKey());
+            if (rec == null || rec.category != AppClassificationStore.Category.SYSTEM) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 把所有系统应用移回「系统应用」栏（恢复默认）。
+     *
+     * <p>判定依据：以当前扫描缓存中 {@link AppScanner.AppEntry#system} 为 true
+     * 的应用集合为准（与 {@link AppScanner#isSystemApp} 的判定一致），
+     * 把它们的分类统一重置为 {@link AppClassificationStore.Category#SYSTEM}。
+     * 勾选状态保留（与分类栏之间移动的语义一致），仅重置分类归属。
+     *
+     * @return 本次被移回系统应用栏的应用数量（0 表示无需移动）
+     */
+    public int resetSystemAppsToDefault() {
+        Map<String, AppScanner.AppEntry> info = appInfoCache;
+        if (info == null || info.isEmpty()) {
+            return 0;
+        }
+        List<String> systemPkgs = new ArrayList<>();
+        for (Map.Entry<String, AppScanner.AppEntry> e : info.entrySet()) {
+            if (e.getValue() != null && e.getValue().system) {
+                systemPkgs.add(e.getKey());
+            }
+        }
+        if (systemPkgs.isEmpty()) {
+            return 0;
+        }
+        assignToCategory(systemPkgs, AppClassificationStore.Category.SYSTEM);
+        return systemPkgs.size();
     }
 
     /** 切换单个应用的勾选状态（仅二/三/四栏有效）。 */
