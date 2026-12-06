@@ -3,9 +3,11 @@ package com.gzjjjfree.goout;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -107,6 +109,12 @@ public class AppClassificationActivity extends Activity
     private static final String TAB_INACTIVE_COLOR = "#757575";
     private static final String TAB_INDICATOR_COLOR = "#1976D2";
 
+    /** 侧边分流按钮三态配色：未选中（启用但无勾选应用）背景/文字、禁用背景/文字。 */
+    private static final int SIDE_BTN_UNSELECTED_BG = 0xFFE0E0E0;
+    private static final int SIDE_BTN_UNSELECTED_TEXT = 0xFF424242;
+    private static final int SIDE_BTN_DISABLED_BG = 0xFFBDBDBD;
+    private static final int SIDE_BTN_DISABLED_TEXT = 0xFF757575;
+
     private AppClassificationViewModel viewModel;
     /** 当前选中的标签索引（替代原 TabHost.getCurrentTab()）。初始化为 -1 表示尚未选中任何标签。 */
     private int currentTab = -1;
@@ -169,6 +177,17 @@ public class AppClassificationActivity extends Activity
         buildUi();
         applyNarrowLayoutIfNeeded();
         viewModel.refresh();
+        
+        // 修复：强制触发一次重绘，确保 GradientDrawable 背景在首帧渲染时被正确应用。
+        // 问题根因：Button 的 GradientDrawable 背景在 onCreate 中设置后，
+        // 如果 Activity 的首帧渲染发生在背景 Drawable 完全初始化之前，
+        // 按钮会显示为黑色（默认背景色）。通过 post() 强制重绘可以解决此问题。
+        if (btnApplyWhitelist != null) {
+            btnApplyWhitelist.post(() -> {
+                btnApplyWhitelist.invalidate();
+                btnApplyWhitelist.requestLayout();
+            });
+        }
     }
 
     @Override
@@ -749,27 +768,35 @@ public class AppClassificationActivity extends Activity
         b.setAllCaps(false);
         
         // 修复：禁用 StateListAnimator 防止初始渲染时背景被系统样式覆盖
-        // Android 5.0+ 的 Button 默认带有 StateListAnimator，会在状态变化时
-        // 应用动画效果，可能导致 GradientDrawable 背景在首次渲染时显示异常
         b.setStateListAnimator(null);
-        
-        // 修复：显式设置 elevation 为 0，防止阴影导致的渲染问题
         b.setElevation(0f);
         
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(18));
-        bg.setColor(color);
+        // 修复：使用 StateListDrawable 包装 GradientDrawable，确保背景在所有状态下都能正确渲染。
+        // 问题根因：Button 的 GradientDrawable 背景在首帧渲染时未被正确绘制，
+        // 使用 StateListDrawable 可以确保背景 Drawable 被正确初始化和渲染。
+        GradientDrawable normal = makeActionButtonDrawable(color, 0);
+        GradientDrawable pressed = makeActionButtonDrawable(mixWithWhite(color, 0.25f), 0);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        states.addState(new int[]{}, normal);
         
-        // 修复：使用 setBackgroundDrawable 确保背景立即应用，
-        // 避免某些 OEM 系统上 setBackground 的延迟渲染问题
-        b.setBackgroundDrawable(bg);
-        
-        // 修复：确保按钮初始状态为启用，防止禁用状态下的样式覆盖
+        b.setBackgroundDrawable(states);
         b.setEnabled(true);
         b.setClickable(true);
         b.setFocusable(true);
         
         return b;
+    }
+    
+    /** 构建应用白名单按钮的背景 Drawable（圆角矩形）。 */
+    private GradientDrawable makeActionButtonDrawable(int color, int strokeWidth) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(18));
+        bg.setColor(color);
+        if (strokeWidth > 0) {
+            bg.setStroke(strokeWidth, Color.WHITE);
+        }
+        return bg;
     }
 
     private LinearLayout.LayoutParams actionBtnLp() {
@@ -797,6 +824,8 @@ public class AppClassificationActivity extends Activity
         // 修复：禁用 StateListAnimator 防止初始渲染时背景被系统样式覆盖
         b.setStateListAnimator(null);
         b.setElevation(0f);
+        // 允许获得焦点以触发 focused 态样式（键盘/方向键导航时可见）
+        b.setFocusable(true);
         
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(20));
@@ -858,9 +887,9 @@ public class AppClassificationActivity extends Activity
                 applySideButtonLayouts(col, false);
             }
         }
-        // 布局切换后刷新按钮启用状态
+        // 布局切换后刷新按钮启用/选中状态
         for (int i = 0; i < TAB_COUNT; i++) {
-            updateSideButtonState(i, isSideButtonEnabled(i));
+            updateSideButtonState(i);
         }
     }
 
@@ -883,12 +912,26 @@ public class AppClassificationActivity extends Activity
         }
     }
 
-    /** 更新某个栏的右侧分流按钮启用/禁用状态与背景色。 */
-    private void updateSideButtonState(int tabIndex, boolean enabled) {
+    /**
+     * 更新某个栏的右侧分流按钮的完整状态（启用/禁用 + 选中/未选中）。
+     *
+     * <p>状态语义：
+     * <ul>
+     *   <li>总览栏（→ 代理 / → 不代理）：有选中应用 = 选中态（按钮原色），
+     *       无选中应用 = 未选中态（浅灰），全局代理开启 = 禁用态。</li>
+     *   <li>分类栏（→ 总览）：栏内有勾选应用 = 选中态，无勾选 = 未选中态，
+     *       栏内无应用或全局代理开启 = 禁用态。</li>
+     * </ul>
+     * 点击选中项/取消选中、切换栏、勾选变化时都会经由 updateSelectionUi()
+     * 重新计算并刷新按钮外观，保证与当前数据同步。
+     */
+    private void updateSideButtonState(int tabIndex) {
+        boolean enabled = isSideButtonEnabled(tabIndex);
+        boolean selected = isSideButtonSelected(tabIndex);
         if (tabIndex == TAB_OVERVIEW && overviewSideButtons.length > 0) {
             // 总览栏有两个侧边按钮（→ 代理 / → 不代理），需同时更新
             for (Button b : overviewSideButtons) {
-                applySideButtonStyle(b, enabled);
+                applySideButtonStyle(b, enabled, selected);
             }
             return;
         }
@@ -896,28 +939,110 @@ public class AppClassificationActivity extends Activity
         if (b == null) {
             return;
         }
-        applySideButtonStyle(b, enabled);
+        applySideButtonStyle(b, enabled, selected);
     }
 
-    /** 应用单个侧边按钮的启用/禁用样式（背景色 + 文字色）。 */
-    private void applySideButtonStyle(Button b, boolean enabled) {
+    /**
+     * 判断某个栏的侧边按钮当前是否处于"选中态"（有可操作的目标应用）。
+     * 总览栏看多选集合，分类栏看当前栏的勾选应用。
+     */
+    private boolean isSideButtonSelected(int tabIndex) {
+        if (tabIndex == TAB_OVERVIEW) {
+            return !viewModel.getSelection().isEmpty();
+        }
+        return hasCheckedItems(tabIndex);
+    }
+
+    /** 当前栏（二/三/四栏）是否有被勾选（checked）的应用。 */
+    private boolean hasCheckedItems(int tabIndex) {
+        for (AppClassificationViewModel.AppItem item : getCurrentItems(tabIndex)) {
+            if (item.checked) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 应用单个侧边按钮的三态样式（背景色 + 文字色 + 按下态/焦点态）。
+     *
+     * <p>状态优先级：禁用 > 选中 > 未选中。
+     * 按下态（pressed）与焦点态（focused）通过 StateListDrawable 叠加实现：
+     * 按下时背景加深、文字变暗；获得焦点时叠加一圈主题色描边。
+     */
+    private void applySideButtonStyle(Button b, boolean enabled, boolean selected) {
         if (b == null) {
             return;
         }
         b.setEnabled(enabled);
         int baseColor = (Integer) b.getTag();
+        b.setBackgroundDrawable(buildSideButtonBackground(baseColor, enabled, selected));
+        b.setTextColor(buildSideButtonTextColor(enabled, selected));
+    }
+
+    /** 构建侧边按钮的三态背景（含按下态/焦点态叠加层）。 */
+    private android.graphics.drawable.Drawable buildSideButtonBackground(int baseColor, boolean enabled, boolean selected) {
+        int normalColor;
+        if (!enabled) {
+            normalColor = SIDE_BTN_DISABLED_BG;
+        } else if (selected) {
+            normalColor = baseColor;
+        } else {
+            normalColor = SIDE_BTN_UNSELECTED_BG;
+        }
+        GradientDrawable normal = makeSideButtonDrawable(normalColor, 0);
+        if (!enabled) {
+            // 禁用态无交互反馈，直接返回静态背景
+            return normal;
+        }
+        // 按下态：背景加深（与白色按 25% 混合模拟变暗）
+        GradientDrawable pressed = makeSideButtonDrawable(mixWithWhite(normalColor, 0.25f), 0);
+        // 焦点态：原色背景 + 主题色描边（键盘/方向键导航时可见）
+        GradientDrawable focused = makeSideButtonDrawable(normalColor, dp(2));
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[]{}, normal);
+        return states;
+    }
+
+    /** 构建侧边按钮的三态文字颜色（StateListDrawable 形式，按下/焦点态文字变暗）。 */
+    private ColorStateList buildSideButtonTextColor(boolean enabled, boolean selected) {
+        int normalColor;
+        if (!enabled) {
+            normalColor = SIDE_BTN_DISABLED_TEXT;
+        } else if (selected) {
+            normalColor = Color.WHITE;
+        } else {
+            normalColor = SIDE_BTN_UNSELECTED_TEXT;
+        }
+        int pressedColor = mixWithWhite(normalColor, 0.25f);
+        return new ColorStateList(
+                new int[][]{
+                        new int[]{android.R.attr.state_pressed},
+                        new int[]{android.R.attr.state_focused},
+                        new int[]{},
+                },
+                new int[]{pressedColor, normalColor, normalColor});
+    }
+
+    /** 创建圆角胶囊背景；strokeColorPx > 0 时叠加一圈描边（用于焦点态）。 */
+    private GradientDrawable makeSideButtonDrawable(int color, int strokeColorPx) {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(20));
-        if (enabled) {
-            bg.setColor(baseColor);
-            b.setTextColor(Color.WHITE);
-        } else {
-            bg.setColor(Color.parseColor("#BDBDBD"));
-            b.setTextColor(Color.parseColor("#757575"));
+        bg.setColor(color);
+        if (strokeColorPx > 0) {
+            bg.setStroke(dp(2), Color.parseColor(TAB_ACTIVE_COLOR));
         }
-        // 修复：使用 setBackgroundDrawable 确保背景立即应用，
-        // 避免某些 OEM 系统上 setBackground 的延迟渲染问题
-        b.setBackgroundDrawable(bg);
+        return bg;
+    }
+
+    /** 把颜色与白色按 ratio 混合（ratio=0.25 即向白色靠 25%，用于模拟按下变暗）。 */
+    private int mixWithWhite(int color, float ratio) {
+        int r = (int) (Color.red(color) + (255 - Color.red(color)) * ratio);
+        int g = (int) (Color.green(color) + (255 - Color.green(color)) * ratio);
+        int b = (int) (Color.blue(color) + (255 - Color.blue(color)) * ratio);
+        return Color.rgb(r, g, b);
     }
 
     // ------------------------------------------------------------------
@@ -1144,22 +1269,24 @@ public class AppClassificationActivity extends Activity
     }
 
     private void onMoveSelection(AppClassificationStore.Category category) {
-        Set<String> sel = viewModel.getSelection();
-        if (sel.isEmpty()) {
-            // 分类栏「→ 总览」不依赖多选：把当前栏全部应用移回总览
-            if (category == AppClassificationStore.Category.UNCLASSIFIED
-                    && currentTab != TAB_OVERVIEW) {
-                List<String> all = new ArrayList<>();
-                for (AppClassificationViewModel.AppItem item : getCurrentItems(currentTab)) {
-                    all.add(item.packageName);
+        if (category == AppClassificationStore.Category.UNCLASSIFIED
+                && currentTab != TAB_OVERVIEW) {
+            // 分类栏「→ 总览」：仅移动当前栏已勾选的应用（与总览栏分流按钮逻辑一致）
+            List<String> checked = new ArrayList<>();
+            for (AppClassificationViewModel.AppItem item : getCurrentItems(currentTab)) {
+                if (item.checked) {
+                    checked.add(item.packageName);
                 }
-                if (all.isEmpty()) {
-                    showToast("当前栏没有应用");
-                    return;
-                }
-                movePackagesToOverview(all);
+            }
+            if (checked.isEmpty()) {
+                showToast("请先勾选要移回总览的应用");
                 return;
             }
+            movePackagesToOverview(checked);
+            return;
+        }
+        Set<String> sel = viewModel.getSelection();
+        if (sel.isEmpty()) {
             showToast("请先在总览栏勾选要分流的应用");
             return;
         }
@@ -1366,9 +1493,9 @@ public class AppClassificationActivity extends Activity
             selectionInfo.setText("当前栏勾选即进入白名单");
         }
 
-        // 刷新各栏右侧固定分流按钮的启用/禁用状态
+        // 刷新各栏右侧固定分流按钮的启用/禁用 + 选中/未选中状态
         for (int i = 0; i < TAB_COUNT; i++) {
-            updateSideButtonState(i, isSideButtonEnabled(i));
+            updateSideButtonState(i);
         }
     }
 
@@ -1381,8 +1508,8 @@ public class AppClassificationActivity extends Activity
             // 总览栏：有选中应用才可分流
             return !viewModel.getSelection().isEmpty();
         }
-        // 分类栏「→ 总览」：栏内有应用即可用（移回操作不依赖多选）
-        return !getCurrentItems(tabIndex).isEmpty();
+        // 分类栏「→ 总览」：栏内有勾选应用才可移回（仅移动已勾选的应用）
+        return hasCheckedItems(tabIndex);
     }
 
     // ------------------------------------------------------------------
