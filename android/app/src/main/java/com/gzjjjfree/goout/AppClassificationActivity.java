@@ -49,18 +49,18 @@ import java.util.Set;
  *
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
- *   <li><b>总览</b>：仅显示未归类（UNCLASSIFIED）的应用。分类互斥：每个应用只归属
- *       一个分类、只出现在一个分栏中，各分栏显示内容严格由应用的当前分类推导。
- *       核心职责是分流：用户勾选后通过列表框内悬浮的按钮（→ 代理 / → 不代理）把应用分配到
- *       第二栏或第三栏。分类栏列表框内另有悬浮的「→ 总览」按钮可移回。</li>
- *   <li><b>可能会进入代理</b>：勾选机制，勾选后点击底部「应用白名单」按钮加入白名单。</li>
- *   <li><b>不可能进入代理</b>：勾选机制。⚠ 语义澄清：本栏名称表达的是"用户判断该应用
- *       不需要/不应该走代理"，但勾选行为与第二栏一致——勾选后点击「应用白名单」按钮
- *       同样加入白名单。未勾选 = 不处理。
- *       界面顶部有说明文案避免误解。</li>
- *   <li><b>系统应用</b>：系统应用初始默认归入此栏，默认全部未勾选、不参与代理，
- *       用户可按需勾选后点击「应用白名单」按钮放行。「恢复默认」把系统应用重置回
- *       此栏后，它们只出现在此栏，不再出现在总览栏。</li>
+ *   <li><b>总览</b>：仅显示未归类（UNCLASSIFIED）的应用，系统应用默认不在此列。
+ *       分类互斥：每个应用只归属一个分类、只出现在一个分栏中，各分栏显示内容严格由
+ *       应用的当前分类推导。核心职责是分流：用户勾选后通过列表框内悬浮的按钮
+ *       （→ 代理 / → 不代理）把应用分配到第二栏或第三栏。分类栏列表框内另有悬浮的
+ *       「→ 总览」按钮可移回。</li>
+ *   <li><b>需要代理</b>：需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮
+ *       加入白名单（应用走代理），没勾选的应用将取消代理。</li>
+ *   <li><b>不需要代理</b>：不需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮
+ *       加入白名单（应用走代理），没勾选的应用将取消代理。</li>
+ *   <li><b>系统应用</b>：系统应用默认归类在此；勾选后点击底部「应用白名单」按钮加入白名单
+ *       （应用走代理），没勾选的应用将取消代理。「恢复默认」把系统应用重置回此栏后，
+ *       它们只出现在此栏，不再出现在总览栏。</li>
  * </ol>
  *
  * <p>白名单语义（统一）：白名单是独立于分类与勾选的布尔状态（whitelisted），任何分类移动
@@ -99,13 +99,13 @@ public class AppClassificationActivity extends Activity
     // （英文翻译），并改用 getString() 读取。
     // ------------------------------------------------------------------
 
-    /** 总览栏固定按钮：把选中应用分流到「可能代理」栏。 */
+    /** 总览栏固定按钮：把选中应用分流到「需要代理」栏。 */
     static final String SIDE_BTN_MOVE_TO_PROXY = "→ 代理";
-    /** 总览栏固定按钮：把选中应用分流到「不可能代理」栏。 */
+    /** 总览栏固定按钮：把选中应用分流到「不需要代理」栏。 */
     static final String SIDE_BTN_MOVE_TO_NO_PROXY = "→ 不代理";
     /** 上述按钮的无障碍描述（TalkBack 朗读），与按钮文案语义一致。 */
-    static final String SIDE_BTN_MOVE_TO_PROXY_DESC = "分流到可能代理";
-    static final String SIDE_BTN_MOVE_TO_NO_PROXY_DESC = "分流到不可能代理";
+    static final String SIDE_BTN_MOVE_TO_PROXY_DESC = "需要代理";
+    static final String SIDE_BTN_MOVE_TO_NO_PROXY_DESC = "不需要代理";
     /** 分类栏固定按钮：把本栏应用移回总览。 */
     static final String SIDE_BTN_MOVE_TO_OVERVIEW = "→ 总览";
     static final String SIDE_BTN_MOVE_TO_OVERVIEW_DESC = "移回总览";
@@ -340,8 +340,8 @@ public class AppClassificationActivity extends Activity
 
         // 构建四个栏内容并注册标签
         addTab(TAB_OVERVIEW, "总览", buildOverviewTab());
-        addTab(TAB_MAYBE_PROXY, "可能代理", buildCategoryTab(TAB_MAYBE_PROXY));
-        addTab(TAB_NEVER_PROXY, "不可能代理", buildCategoryTab(TAB_NEVER_PROXY));
+        addTab(TAB_MAYBE_PROXY, "需要代理", buildCategoryTab(TAB_MAYBE_PROXY));
+        addTab(TAB_NEVER_PROXY, "不需要代理", buildCategoryTab(TAB_NEVER_PROXY));
         addTab(TAB_SYSTEM, "系统应用", buildCategoryTab(TAB_SYSTEM));
 
         tabHostWrapper.addView(tabRow);
@@ -525,7 +525,7 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("总览仅显示未归类的应用。勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
+        hint.setText("总览仅显示未归类的应用，系统应用默认不在此列；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
@@ -595,15 +595,14 @@ public class AppClassificationActivity extends Activity
         // 栏内说明
         TextView hint = new TextView(this);
         if (tabIndex == TAB_MAYBE_PROXY) {
-            hint.setText("勾选后点击底部「应用白名单」按钮加入白名单（可能走代理）。");
+            hint.setText("需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
         } else if (tabIndex == TAB_NEVER_PROXY) {
-            hint.setText("⚠ 本栏指「用户判断无需代理」的应用。勾选后点击「应用白名单」按钮加入白名单；" +
-                    "未勾选 = 不处理。命名仅为分类语义，不影响白名单规则。");
+            hint.setText("不需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
         } else {
-            hint.setText("系统应用默认不参与代理。勾选后点击「应用白名单」按钮可按需放行。");
+            hint.setText("系统应用默认归类在此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
         }
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        hint.setTextColor(tabIndex == TAB_NEVER_PROXY ? Color.parseColor("#B26A00") : Color.parseColor("#888888"));
+        hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
         container.addView(hint, lpMatchWrap());
 
@@ -1525,7 +1524,7 @@ public class AppClassificationActivity extends Activity
         AppClassificationViewModel.AppItem item = adapters[tabIndex].getItem(position);
         String[] options;
         if (tabIndex == TAB_OVERVIEW) {
-            options = new String[]{"移入「可能代理」", "移入「不可能代理」", "切换选择"};
+            options = new String[]{"移入「需要代理」", "移入「不需要代理」", "切换选择"};
         } else {
             options = new String[]{"移回总览", viewModel.isChecked(item.packageName) ? "取消勾选" : "勾选"};
         }
@@ -1653,7 +1652,7 @@ public class AppClassificationActivity extends Activity
         } else if (currentTab == TAB_OVERVIEW) {
             selectionInfo.setText(sel.isEmpty() ? "未选择应用" : "已选择 " + sel.size() + " 个应用");
         } else {
-            selectionInfo.setText("勾选后点击「应用白名单」加入白名单");
+            selectionInfo.setText("勾选后点击底部「应用白名单」按钮加入白名单（应用走代理）");
         }
 
         // 刷新各栏悬浮分流按钮的启用/禁用 + 选中/未选中状态

@@ -92,9 +92,9 @@ public final class AppClassificationViewModel {
     public static final class UiState {
         /** 第一栏：总览（仅 category == UNCLASSIFIED 的未归类应用；已归类应用只出现在其分类栏）。 */
         public final List<AppItem> overview;
-        /** 第二栏：可能会进入代理。 */
+        /** 第二栏：需要代理。 */
         public final List<AppItem> maybeProxy;
-        /** 第三栏：不可能进入代理。 */
+        /** 第三栏：不需要代理。 */
         public final List<AppItem> neverProxy;
         /** 第四栏：系统应用（系统应用初始默认归入此栏）。 */
         public final List<AppItem> systemApps;
@@ -297,7 +297,7 @@ public final class AppClassificationViewModel {
                 isScanning, scanError);
     }
 
-    /** 对单栏列表应用搜索过滤与排序（原地修改）。tabIndex: 0=总览 1=可能代理 2=不可能代理 3=系统应用 */
+    /** 对单栏列表应用搜索过滤与排序（原地修改）。tabIndex: 0=总览 1=需要代理 2=不需要代理 3=系统应用 */
     private void applyFilterAndSort(List<AppItem> list, int tabIndex) {
         String q = (tabIndex >= 0 && tabIndex < tabSearchQueries.length) ? tabSearchQueries[tabIndex] : null;
         if (q != null && !q.isEmpty()) {
@@ -515,7 +515,7 @@ public final class AppClassificationViewModel {
         selection.clear();
     }
 
-    /** 设置指定栏的搜索词（触发重新过滤）。tabIndex: 0=总览 1=可能代理 2=不可能代理 3=系统应用 */
+    /** 设置指定栏的搜索词（触发重新过滤）。tabIndex: 0=总览 1=需要代理 2=不需要代理 3=系统应用 */
     public void setSearchQueryForTab(int tabIndex, String query) {
         if (tabIndex < 0 || tabIndex >= tabSearchQueries.length) {
             return;

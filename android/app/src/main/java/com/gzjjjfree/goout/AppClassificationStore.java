@@ -55,9 +55,9 @@ public final class AppClassificationStore {
     public enum Category {
         /** 总览栏：未分类的应用（总览栏仅显示此分类的应用；此分类表示"未归类"）。 */
         UNCLASSIFIED("UNCLASSIFIED"),
-        /** 第二栏：可能会进入代理（用户判断可能走代理的应用）。 */
+        /** 第二栏：需要代理（需要走代理的应用归类到此）。 */
         MAYBE_PROXY("MAYBE_PROXY"),
-        /** 第三栏：不可能进入代理（用户判断不走代理的应用；勾选仍进白名单，见类注释）。 */
+        /** 第三栏：不需要代理（不需要走代理的应用归类到此；勾选仍进白名单，见类注释）。 */
         NEVER_PROXY("NEVER_PROXY"),
         /** 第四栏：系统应用（初始默认归入此栏，默认未勾选）。 */
         SYSTEM("SYSTEM");
