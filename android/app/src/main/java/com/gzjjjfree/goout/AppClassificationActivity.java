@@ -213,6 +213,9 @@ public class AppClassificationActivity extends Activity
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // 退出界面时彻底重置勾选状态：无论是返回键、关闭、销毁还是进程被杀，
+        // 重新进入时所有条目必须处于未勾选状态。
+        viewModel.clearChecked();
         viewModel.setListener(null);
         viewModel.shutdown();
     }
@@ -991,7 +994,7 @@ public class AppClassificationActivity extends Activity
     /** 当前栏（二/三/四栏）是否有被勾选（checked）的应用。 */
     private boolean hasCheckedItems(int tabIndex) {
         for (AppClassificationViewModel.AppItem item : getCurrentItems(tabIndex)) {
-            if (item.checked) {
+            if (viewModel.isChecked(item.packageName)) {
                 return true;
             }
         }
@@ -1220,10 +1223,10 @@ public class AppClassificationActivity extends Activity
             // - 未勾选：固定宽度、单行省略号截断（overflow hidden），不撑宽容器；
             // - 已勾选：自动换行完整展示超长包名，行高随内容自适应增长。
             // 总览栏：复选框 = 多选选中状态（selection 集合）；
-            // 分类栏：复选框 = 勾选状态（Store.checked，临时选中，不等于白名单）。
+            // 分类栏：复选框 = 勾选状态（纯内存临时状态，不做持久化）。
             boolean checked = tabIndex == TAB_OVERVIEW
                     ? viewModel.getSelection().contains(item.packageName)
-                    : item.checked;
+                    : viewModel.isChecked(item.packageName);
 
             name.setText(item.name);
             pkg.setText(item.packageName);
@@ -1325,7 +1328,7 @@ public class AppClassificationActivity extends Activity
             // 分类栏「→ 总览」：仅移动当前栏已勾选的应用（与总览栏分流按钮逻辑一致）
             List<String> checked = new ArrayList<>();
             for (AppClassificationViewModel.AppItem item : getCurrentItems(currentTab)) {
-                if (item.checked) {
+                if (viewModel.isChecked(item.packageName)) {
                     checked.add(item.packageName);
                 }
             }
@@ -1493,8 +1496,8 @@ public class AppClassificationActivity extends Activity
                 // 总览栏：复选框 = 多选选中状态（selection 集合）
                 checked = viewModel.getSelection().contains(item.packageName);
             } else {
-                // 分类栏：复选框 = 勾选状态（Store.checked，临时选中）
-                checked = item.checked;
+                // 分类栏：复选框 = 勾选状态（纯内存临时状态，不做持久化）
+                checked = viewModel.isChecked(item.packageName);
             }
             if (checked) {
                 checkedPackages.add(item.packageName);
@@ -1524,7 +1527,7 @@ public class AppClassificationActivity extends Activity
         if (tabIndex == TAB_OVERVIEW) {
             options = new String[]{"移入「可能代理」", "移入「不可能代理」", "切换选择"};
         } else {
-            options = new String[]{"移回总览", item.checked ? "取消勾选" : "勾选"};
+            options = new String[]{"移回总览", viewModel.isChecked(item.packageName) ? "取消勾选" : "勾选"};
         }
         // 简化实现：用 Toast 提示 + 直接执行第一个选项的替代方案
         // 完整实现应使用 PopupMenu，此处为保持无依赖用 AlertDialog 风格

@@ -60,22 +60,19 @@ public final class AppClassificationViewModel {
         public final boolean disabled;
         public final long firstInstallTime;
         public final long lastUpdateTime;
-        /** 当前栏的临时勾选状态（不等于白名单，与白名单显示无关）。 */
-        public final boolean checked;
         /** 是否进入代理白名单（独立于分类与勾选，任何移动都不清除；UI 仅以底色标识）。 */
         public final boolean whitelisted;
         /** 首次发现时间（用于"按安装时间排序"的兜底）。 */
         public final long firstSeen;
 
         public AppItem(String packageName, String name, boolean system, boolean disabled,
-                       long firstInstallTime, long lastUpdateTime, boolean checked, boolean whitelisted, long firstSeen) {
+                       long firstInstallTime, long lastUpdateTime, boolean whitelisted, long firstSeen) {
             this.packageName = packageName;
             this.name = name;
             this.system = system;
             this.disabled = disabled;
             this.firstInstallTime = firstInstallTime;
             this.lastUpdateTime = lastUpdateTime;
-            this.checked = checked;
             this.whitelisted = whitelisted;
             this.firstSeen = firstSeen;
         }
@@ -164,6 +161,10 @@ public final class AppClassificationViewModel {
     // 多选状态（包名集合），由 UI 层维护
     private final Set<String> selection = Collections.synchronizedSet(new HashSet<>());
 
+    // 勾选状态（包名集合），纯内存字段，仅存在于当前界面会话，不做任何持久化。
+    // 退出界面（finish/销毁/进程被杀）后重新进入时，此集合为空，所有条目未勾选。
+    private final Set<String> checkedPackages = Collections.synchronizedSet(new HashSet<>());
+
     private volatile Listener listener;
     private volatile UiState lastState;
 
@@ -244,7 +245,7 @@ public final class AppClassificationViewModel {
             AppItem item = new AppItem(
                     pkg, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
-                    rec.checked, rec.whitelisted, rec.firstSeen);
+                    rec.whitelisted, rec.firstSeen);
 
             // 分类互斥：每个应用只进入其 category 对应的唯一分栏。
             // 总览栏只含 UNCLASSIFIED（未归类）应用；已归类应用（含系统应用）
@@ -276,7 +277,7 @@ public final class AppClassificationViewModel {
             AppItem item = new AppItem(
                     info2.packageName, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
-                    false, false, System.currentTimeMillis());
+                    false, System.currentTimeMillis());
             if (info2.system) {
                 systemApps.add(item);
             } else {
@@ -372,9 +373,10 @@ public final class AppClassificationViewModel {
     /**
      * 「应用白名单」按钮：把当前栏中已勾选的应用加入白名单，未勾选的应用取消白名单。
      * 所有栏同一逻辑。白名单独立于分类，任何移动都不清除。
+     * 注意：勾选状态是纯内存临时状态，白名单是持久化状态，两者独立。
      *
      * @param packageNames 当前栏中所有应用的包名列表
-     * @param checkedPackages 当前栏中已勾选的应用包名集合
+     * @param checkedPackages 当前栏中已勾选的应用包名集合（来自内存 checkedPackages）
      */
     public void applyWhitelistForTab(List<String> packageNames, Set<String> checkedPackages) {
         if (packageNames == null || packageNames.isEmpty()) {
@@ -440,28 +442,44 @@ public final class AppClassificationViewModel {
         return systemPkgs.size();
     }
 
-    /** 切换单个应用的勾选状态（当前栏的临时选中状态，不等于白名单）。 */
+    /** 切换单个应用的勾选状态（纯内存临时状态，不做任何持久化）。 */
     public void toggleChecked(String packageName) {
-        UiState s = lastState;
-        if (s == null) {
+        if (packageName == null) {
             return;
         }
-        boolean currentlyChecked = isCheckedInState(s, packageName);
-        store.setChecked(packageName, !currentlyChecked);
+        synchronized (checkedPackages) {
+            if (!checkedPackages.remove(packageName)) {
+                checkedPackages.add(packageName);
+            }
+        }
         recomputeAndEmit();
     }
 
-    /** 批量设置勾选状态（全选/反选）。 */
+    /** 批量设置勾选状态（全选/反选，纯内存临时状态，不做任何持久化）。 */
     public void setCheckedBatch(List<String> packageNames, boolean checked) {
         if (packageNames == null || packageNames.isEmpty()) {
             return;
         }
-        Map<String, Boolean> checks = new HashMap<>();
-        for (String pkg : packageNames) {
-            checks.put(pkg, checked);
+        synchronized (checkedPackages) {
+            if (checked) {
+                checkedPackages.addAll(packageNames);
+            } else {
+                checkedPackages.removeAll(packageNames);
+            }
         }
-        store.setCheckedBatch(checks);
         recomputeAndEmit();
+    }
+
+    /** 清空所有勾选状态（退出界面时调用，确保重新进入时全部未勾选）。 */
+    public void clearChecked() {
+        checkedPackages.clear();
+    }
+
+    /** 判断某应用是否处于勾选状态（纯内存查询）。 */
+    public boolean isChecked(String packageName) {
+        synchronized (checkedPackages) {
+            return checkedPackages.contains(packageName);
+        }
     }
 
     /** 当前栏内全选/反选（UI 层传入当前栏的包名列表）。 */
@@ -546,30 +564,6 @@ public final class AppClassificationViewModel {
         recomputeAndEmit();
     }
 
-    /**
-     * 判断某应用在分类栏中是否处于勾选状态（checked 是每栏独立的临时选中状态）。
-     * 注意：分类互斥后总览栏只含未归类应用，但总览栏的复选框是"多选选中"
-     * （selection 集合），与分类栏的 checked 是两套状态。toggleChecked 只在
-     * 分类栏被调用，因此这里只查分类栏（二/三/四栏），不查总览栏。
-     */
-    private boolean isCheckedInState(UiState s, String packageName) {
-        for (AppItem item : s.maybeProxy) {
-            if (item.packageName.equals(packageName)) {
-                return item.checked;
-            }
-        }
-        for (AppItem item : s.neverProxy) {
-            if (item.packageName.equals(packageName)) {
-                return item.checked;
-            }
-        }
-        for (AppItem item : s.systemApps) {
-            if (item.packageName.equals(packageName)) {
-                return item.checked;
-            }
-        }
-        return false;
-    }
 
     private void recomputeAndEmit() {
         emitState(buildState(false, null));
