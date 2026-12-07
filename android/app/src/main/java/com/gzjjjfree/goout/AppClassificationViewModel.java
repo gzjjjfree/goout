@@ -455,7 +455,7 @@ public final class AppClassificationViewModel {
         recomputeAndEmit();
     }
 
-    /** 批量设置勾选状态（全选/反选，纯内存临时状态，不做任何持久化）。 */
+    /** 批量设置勾选状态（全选，纯内存临时状态，不做任何持久化）。 */
     public void setCheckedBatch(List<String> packageNames, boolean checked) {
         if (packageNames == null || packageNames.isEmpty()) {
             return;
@@ -466,6 +466,36 @@ public final class AppClassificationViewModel {
             } else {
                 checkedPackages.removeAll(packageNames);
             }
+        }
+        recomputeAndEmit();
+    }
+
+    /**
+     * 反选：把给定包名列表中每个应用的勾选状态逐个取反（纯内存临时状态，不做任何持久化）。
+     * 规则无条件成立：无论初始是全选、部分选中还是零个勾选，点击一次后都得到
+     * 与之前完全互补的选择结果（原来勾选的变为不勾选，原来不勾选的变为勾选）。
+     */
+    public void invertCheckedForTab(List<String> packageNames) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            return;
+        }
+        synchronized (checkedPackages) {
+            for (String pkg : packageNames) {
+                if (!checkedPackages.remove(pkg)) {
+                    checkedPackages.add(pkg);
+                }
+            }
+        }
+        recomputeAndEmit();
+    }
+
+    /** 清空给定包名列表的勾选状态（「应用白名单」按钮处理后调用，纯内存临时状态）。 */
+    public void clearCheckedForTab(List<String> packageNames) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            return;
+        }
+        synchronized (checkedPackages) {
+            checkedPackages.removeAll(packageNames);
         }
         recomputeAndEmit();
     }
@@ -488,6 +518,24 @@ public final class AppClassificationViewModel {
             selection.addAll(packageNames);
         } else {
             selection.removeAll(packageNames);
+        }
+    }
+
+    /**
+     * 反选：把给定包名列表中每个应用的选中状态逐个取反（总览栏多选用）。
+     * 规则无条件成立：无论初始是全选、部分选中还是零个选中，点击一次后都得到
+     * 与之前完全互补的选择结果（原来选中的变为不选中，原来不选中的变为选中）。
+     */
+    public void invertSelectionForTab(List<String> packageNames) {
+        if (packageNames == null || packageNames.isEmpty()) {
+            return;
+        }
+        synchronized (selection) {
+            for (String pkg : packageNames) {
+                if (!selection.remove(pkg)) {
+                    selection.add(pkg);
+                }
+            }
         }
     }
 

@@ -54,12 +54,9 @@ import java.util.Set;
  *       应用的当前分类推导。核心职责是分流：用户勾选后通过列表框内悬浮的按钮
  *       （→ 代理 / → 不代理）把应用分配到第二栏或第三栏。分类栏列表框内另有悬浮的
  *       「→ 总览」按钮可移回。</li>
- *   <li><b>需要代理</b>：需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮
- *       加入白名单（应用走代理），没勾选的应用将取消代理。</li>
- *   <li><b>不需要代理</b>：不需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮
- *       加入白名单（应用走代理），没勾选的应用将取消代理。</li>
- *   <li><b>系统应用</b>：系统应用默认归类在此；勾选后点击底部「应用白名单」按钮加入白名单
- *       （应用走代理），没勾选的应用将取消代理。「恢复默认」把系统应用重置回此栏后，
+ *   <li><b>需要代理</b>：需要走代理的应用可归类到此。</li>
+ *   <li><b>不需要代理</b>：不需要走代理的应用可归类到此。</li>
+ *   <li><b>系统应用</b>：系统应用默认归类在此。「恢复默认」把系统应用重置回此栏后，
  *       它们只出现在此栏，不再出现在总览栏。</li>
  * </ol>
  *
@@ -525,7 +522,7 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("总览仅显示未归类的应用，系统应用默认不在此列；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
+        hint.setText("总览仅显示未归类的应用，系统应用默认不在此列。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
@@ -595,11 +592,11 @@ public class AppClassificationActivity extends Activity
         // 栏内说明
         TextView hint = new TextView(this);
         if (tabIndex == TAB_MAYBE_PROXY) {
-            hint.setText("需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
+            hint.setText("需要走代理的应用可归类到此。");
         } else if (tabIndex == TAB_NEVER_PROXY) {
-            hint.setText("不需要走代理的应用可归类到此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
+            hint.setText("不需要走代理的应用可归类到此。");
         } else {
-            hint.setText("系统应用默认归类在此；勾选后点击底部「应用白名单」按钮加入白名单（应用走代理），没勾选的应用将取消代理。");
+            hint.setText("系统应用默认归类在此。");
         }
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
@@ -1249,7 +1246,13 @@ public class AppClassificationActivity extends Activity
             if (tabIndex == TAB_OVERVIEW) {
                 // 总览栏：复选框表示"已选中待分流"（多选选中状态）
                 cb.setChecked(checked);
-                row.setBackgroundColor(checked ? Color.parseColor("#EDE7F6") : Color.WHITE);
+                if (item.whitelisted) {
+                    // 白名单应用：浅蓝底色标识"已在白名单"（与勾选态无关，
+                    // 与分类栏的白名单底色显示逻辑一致）
+                    row.setBackgroundColor(Color.parseColor("#E3F2FD"));
+                } else {
+                    row.setBackgroundColor(checked ? Color.parseColor("#EDE7F6") : Color.WHITE);
+                }
             } else {
                 // 分类栏：复选框只表示"勾选状态"（临时选中，与白名单无关）。
                 // 白名单应用仅以浅蓝底色标识（whitelisted 独立于分类与勾选，
@@ -1299,6 +1302,17 @@ public class AppClassificationActivity extends Activity
         // ViewModel 会回调 onStateChanged 刷新全部栏
     }
 
+    /**
+     * 「全选」/「反选」按钮：作用于当前栏。
+     *
+     * <p>反选语义（无条件成立，与本栏初始勾选数量无关）：对当前栏内每一个应用行，
+     * 把其勾选/选中状态逐个取反——原来勾选的变为不勾选，原来不勾选的变为勾选。
+     * 无论初始是全选、部分选中还是零个勾选，点击一次后都得到与之前完全互补的
+     * 选择结果，并与底层数据源（ViewModel 的 checkedPackages / selection 集合）一致。
+     *
+     * <p>总览栏操作的是多选选中状态（selection 集合），分类栏操作的是勾选状态
+     * （checkedPackages 集合）；两者修改后都通过 onStateChanged 回调刷新列表。
+     */
     private void onToggleSelectAll(boolean selectAll) {
         int tab = currentTab;
         List<String> pkgs = new ArrayList<>();
@@ -1306,10 +1320,24 @@ public class AppClassificationActivity extends Activity
             pkgs.add(item.packageName);
         }
         if (tab == TAB_OVERVIEW) {
-            viewModel.toggleSelectAll(pkgs, selectAll);
+            if (selectAll) {
+                viewModel.toggleSelectAll(pkgs, true);
+            } else {
+                // 反选：逐个取反总览栏的选中状态（toggleSelectAll(false) 只会清空，
+                // 不是取反，因此必须走 invertSelectionForTab）
+                viewModel.invertSelectionForTab(pkgs);
+            }
+            // 总览栏的 selection 变化不经过 recomputeAndEmit，需手动刷新列表与 UI
+            adapters[tab].notifyDataSetChanged();
         } else {
             // 分类栏的全选/反选作用于勾选状态
-            viewModel.setCheckedBatch(pkgs, selectAll);
+            if (selectAll) {
+                viewModel.setCheckedBatch(pkgs, true);
+            } else {
+                // 反选：逐个取反分类栏的勾选状态（setCheckedBatch(false) 只会清空，
+                // 不是取反，因此必须走 invertCheckedForTab）
+                viewModel.invertCheckedForTab(pkgs);
+            }
         }
         updateSelectionUi();
     }
@@ -1492,6 +1520,10 @@ public class AppClassificationActivity extends Activity
      * 「应用白名单」按钮：把当前栏中已勾选的应用加入白名单，未勾选的应用取消白名单。
      * 所有栏同一逻辑（总览栏也适用）：总览栏无勾选应用时点击 = 取消总览栏所有应用的白名单。
      * 白名单独立于分类，任何分类移动都不清除；只有本按钮显式设置/取消。
+     *
+     * <p>完成后清空当前栏的全部勾选/选中状态：这些勾选已被处理为白名单策略，
+     * 不应继续保留为待处理选择。操作可重复点击且结果幂等（白名单成员关系
+     * 与点击时刻的勾选状态完全对齐，持久化在 Store 中，切换栏位或重启后仍正确保留）。
      */
     private void onApplyWhitelist() {
         // 收集当前栏的包名列表与勾选集合
@@ -1517,7 +1549,17 @@ public class AppClassificationActivity extends Activity
             return;
         }
         // 应用白名单：当前栏已勾选 → 加入白名单；未勾选 → 取消白名单
+        // （双向同步：白名单成员关系与点击时刻的勾选状态完全对齐，而非只做单向添加）
         viewModel.applyWhitelistForTab(packageNames, checkedPackages);
+        // 清空当前栏的全部勾选/选中状态：勾选已被处理为白名单策略，不再保留为待处理选择
+        if (currentTab == TAB_OVERVIEW) {
+            // 总览栏：清空多选选中状态（selection 集合）
+            viewModel.clearSelection();
+            adapters[currentTab].notifyDataSetChanged();
+        } else {
+            // 分类栏：清空勾选状态（checkedPackages 集合）
+            viewModel.clearCheckedForTab(packageNames);
+        }
         // 把最新白名单推送到 Go 侧（代理层）
         List<String> whitelist = viewModel.applyWhitelist();
         if (viewModel.isGlobalProxyEnabled()) {
