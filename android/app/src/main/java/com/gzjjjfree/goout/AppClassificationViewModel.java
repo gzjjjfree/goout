@@ -33,15 +33,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>四栏不变量（由 {@link #buildState()} 强制保证）：
  * <pre>
- *   总览栏 = 全部应用集合（含系统应用与已归类应用；不过滤任何应用）
+ *   总览栏 = category == UNCLASSIFIED 的应用（未归类应用）
  *   第二栏 = category == MAYBE_PROXY 的应用
  *   第三栏 = category == NEVER_PROXY 的应用
  *   第四栏 = category == SYSTEM 的应用（系统应用初始默认归入此栏）
  *   白名单 = 所有 whitelisted == true 的应用包名并集（独立于分类，任何移动都不清除）
  * </pre>
  *
- * <p>注意：总览栏不过滤系统应用——所有应用（含系统应用）都显示在总览栏中。
- * 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
+ * <p>分类互斥不变量：category 是单值字段，每个应用同一时刻只归属一个分类，
+ * 因此每个应用只出现在一个分栏中（各分栏显示内容严格由 category 推导，
+ * 不存在同一应用同时出现在多个分栏的重复归属状态）。
+ * 系统应用初始默认归入第四栏（「系统应用」栏）；「恢复默认」把系统应用
+ * 重置回 SYSTEM 分类后，它们只出现在第四栏，不再出现在总览栏。
  */
 public final class AppClassificationViewModel {
 
@@ -90,7 +93,7 @@ public final class AppClassificationViewModel {
 
     /** 四栏 UI 状态快照。 */
     public static final class UiState {
-        /** 第一栏：总览（全部应用，含系统应用；不过滤系统应用）。 */
+        /** 第一栏：总览（仅 category == UNCLASSIFIED 的未归类应用；已归类应用只出现在其分类栏）。 */
         public final List<AppItem> overview;
         /** 第二栏：可能会进入代理。 */
         public final List<AppItem> maybeProxy;
@@ -145,6 +148,16 @@ public final class AppClassificationViewModel {
 
     // 全量应用信息缓存（包名 -> AppEntry），扫描后填充
     private volatile Map<String, AppScanner.AppEntry> appInfoCache = Collections.emptyMap();
+
+    /**
+     * 获取扫描缓存快照（包名 -> AppEntry，只读引用）。
+     * 供 UI 层以扫描结果为准收集系统应用包名（与 resetSystemAppsToDefault 的
+     * 判定依据一致），避免依赖 UI 快照中某一栏的列表（分类互斥后系统应用
+     * 只出现在系统应用栏，不在总览栏）。
+     */
+    public Map<String, AppScanner.AppEntry> getScanInfoCache() {
+        return appInfoCache;
+    }
     // 当前排序方式与每栏独立搜索词（由 UI 层设置，影响 computeState 的输出顺序）
     private volatile SortMode sortMode = SortMode.BY_NAME;
     private final String[] tabSearchQueries = new String[4];
@@ -201,7 +214,13 @@ public final class AppClassificationViewModel {
         });
     }
 
-    /** 计算四栏快照（纯内存计算，可在任意线程调用）。 */
+    /**
+     * 计算四栏快照（纯内存计算，可在任意线程调用）。
+     *
+     * <p>分类互斥不变量：每个应用只归属一个分类（category 单值），
+     * 各分栏显示内容严格由 category 推导——总览栏只含 UNCLASSIFIED 应用，
+     * 已归类应用只出现在其对应分类栏，任何应用不会同时出现在多个分栏。
+     */
     private UiState buildState(boolean isScanning, String scanError) {
         Map<String, AppScanner.AppEntry> info = appInfoCache;
         Map<String, AppClassificationStore.AppRecord> records = store.getAllRecords();
@@ -227,12 +246,12 @@ public final class AppClassificationViewModel {
                     info2.firstInstallTime, info2.lastUpdateTime,
                     rec.checked, rec.whitelisted, rec.firstSeen);
 
-            // 总览栏显示全部应用（含系统应用），不过滤系统应用。
-            // 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
-            overview.add(item);
-
+            // 分类互斥：每个应用只进入其 category 对应的唯一分栏。
+            // 总览栏只含 UNCLASSIFIED（未归类）应用；已归类应用（含系统应用）
+            // 只出现在其分类栏，不再重复出现在总览栏。
             switch (rec.category) {
                 case UNCLASSIFIED:
+                    overview.add(item);
                     break;
                 case MAYBE_PROXY:
                     maybeProxy.add(item);
@@ -247,9 +266,8 @@ public final class AppClassificationViewModel {
         }
 
         // 兜底：扫描缓存中存在但存储中无记录的应用（理论上 syncAfterScan 已登记，
-        // 此处防御存储损坏/竞态）——全部进总览栏；系统应用同时归第四栏。
-        // 注意：总览栏显示全部应用（含系统应用），不过滤系统应用。
-        // 系统应用初始默认归入第四栏（「系统应用」栏），但总览栏仍显示全部应用。
+        // 此处防御存储损坏/竞态）——按与 syncAfterScan 相同的初始规则归类：
+        // 系统应用归第四栏，其余归总览栏。每个应用仍只进入一个分栏。
         for (Map.Entry<String, AppScanner.AppEntry> e : info.entrySet()) {
             if (records.containsKey(e.getKey())) {
                 continue;
@@ -259,9 +277,10 @@ public final class AppClassificationViewModel {
                     info2.packageName, info2.name, info2.system, info2.disabled,
                     info2.firstInstallTime, info2.lastUpdateTime,
                     false, false, System.currentTimeMillis());
-            overview.add(item);
             if (info2.system) {
                 systemApps.add(item);
+            } else {
+                overview.add(item);
             }
         }
 
@@ -529,7 +548,7 @@ public final class AppClassificationViewModel {
 
     /**
      * 判断某应用在分类栏中是否处于勾选状态（checked 是每栏独立的临时选中状态）。
-     * 注意：总览栏显示全部应用（含已归类应用），但总览栏的复选框是"多选选中"
+     * 注意：分类互斥后总览栏只含未归类应用，但总览栏的复选框是"多选选中"
      * （selection 集合），与分类栏的 checked 是两套状态。toggleChecked 只在
      * 分类栏被调用，因此这里只查分类栏（二/三/四栏），不查总览栏。
      */

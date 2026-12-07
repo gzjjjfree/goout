@@ -22,7 +22,8 @@ import java.util.List;
  *
  * <p>覆盖四栏不变量：
  * <ul>
- *   <li>总览栏 = 全部应用（含系统应用与已归类应用）；总览不过滤任何应用</li>
+ *   <li>分类互斥：每个应用只归属一个分类、只出现在一个分栏中；
+ *       总览栏仅含 UNCLASSIFIED 应用，各分栏显示严格由分类推导</li>
  *   <li>系统应用初始默认归入「系统应用」栏（第四栏）</li>
  *   <li>分类互斥：应用移入某分类后 category 字段被覆盖（单值互斥）</li>
  *   <li>白名单 = 所有 whitelisted=true 的应用包名并集（独立于分类，任何移动都不清除）</li>
@@ -79,8 +80,8 @@ public class AppClassificationViewModelTest {
 
     /**
      * 验证分类互斥：应用移入某分类后，category 字段被覆盖（单值互斥）。
-     * 注意：总览栏显示全部应用（含已归类应用），分类仅决定应用归属哪个分类栏，
-     * 不影响总览栏的显示。
+     * 分类互斥不变量：每个应用只归属一个分类，各分栏显示内容严格由
+     * 当前分类推导（总览栏仅含 UNCLASSIFIED 应用），不存在重复归属。
      * （通过 Store 状态变更模拟 ViewModel.assignToCategory 的效果）
      */
     @Test

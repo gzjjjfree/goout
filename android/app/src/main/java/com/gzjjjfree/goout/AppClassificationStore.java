@@ -41,7 +41,8 @@ import java.util.Set;
  *       从分类栏"移回总览"即把 category 置为 UNCLASSIFIED，但保留 checked 与 whitelisted。</li>
  *   <li>勾选（checked）只是当前栏的临时选中状态，不等于白名单；
  *       白名单（whitelisted）由「应用白名单」按钮显式设置。</li>
- *   <li>系统应用初始默认归入 SYSTEM 栏（第四栏），但总览栏仍显示全部应用（含系统应用）。</li>
+ *   <li>系统应用初始默认归入 SYSTEM 栏（第四栏）；分类互斥：每个应用只归属一个
+ *       分类、只出现在一个分栏中（总览栏仅显示 UNCLASSIFIED 的未归类应用）。</li>
  *   <li>卸载清理：{@link #pruneMissingApps(Set)} 在每次扫描后调用，删除已卸载应用的残留记录。</li>
  *   <li>使用 SharedPreferences 而非 Room：本应用数据量小（数百条），
  *       无需 SQL 查询能力，SharedPreferences 更轻量且无额外依赖
@@ -50,9 +51,9 @@ import java.util.Set;
  */
 public final class AppClassificationStore {
 
-    /** 分类枚举。与 UI 四栏一一对应。 */
+    /** 分类枚举。与 UI 四栏一一对应（分类互斥：每个应用只归属一个分类，只出现在一个分栏）。 */
     public enum Category {
-        /** 总览栏：未分类的应用（总览栏显示全部应用，含系统应用；此分类仅表示"未归类"）。 */
+        /** 总览栏：未分类的应用（总览栏仅显示此分类的应用；此分类表示"未归类"）。 */
         UNCLASSIFIED("UNCLASSIFIED"),
         /** 第二栏：可能会进入代理（用户判断可能走代理的应用）。 */
         MAYBE_PROXY("MAYBE_PROXY"),
@@ -383,8 +384,8 @@ public final class AppClassificationStore {
                 AppRecord r = cache.get(pkg);
                 if (r == null) {
                     // 系统应用初始默认归入 SYSTEM 栏（第四栏，未勾选）；
-                    // 普通应用归入 UNCLASSIFIED。注意：总览栏显示全部应用（含系统应用），
-                    // 此分类仅决定应用初始归属哪一栏，不影响总览栏的显示。
+                    // 普通应用归入 UNCLASSIFIED（总览栏）。分类互斥：
+                    // 此分类决定应用归属的唯一分栏，应用只出现在该分栏中。
                     Category initial = (systemPackages != null && systemPackages.contains(pkg))
                             ? Category.SYSTEM : Category.UNCLASSIFIED;
                     cache.put(pkg, new AppRecord(initial, false, false, now, now));

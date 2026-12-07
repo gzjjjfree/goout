@@ -49,7 +49,8 @@ import java.util.Set;
  *
  * <p>四栏结构（手机屏幕小，同一时刻只显示当前栏）：
  * <ol>
- *   <li><b>总览</b>：显示全部应用（含系统应用，不过滤系统应用；含已归类应用）。
+ *   <li><b>总览</b>：仅显示未归类（UNCLASSIFIED）的应用。分类互斥：每个应用只归属
+ *       一个分类、只出现在一个分栏中，各分栏显示内容严格由应用的当前分类推导。
  *       核心职责是分流：用户勾选后通过列表框内悬浮的按钮（→ 代理 / → 不代理）把应用分配到
  *       第二栏或第三栏。分类栏列表框内另有悬浮的「→ 总览」按钮可移回。</li>
  *   <li><b>可能会进入代理</b>：勾选机制，勾选后点击底部「应用白名单」按钮加入白名单。</li>
@@ -58,7 +59,8 @@ import java.util.Set;
  *       同样加入白名单。未勾选 = 不处理。
  *       界面顶部有说明文案避免误解。</li>
  *   <li><b>系统应用</b>：系统应用初始默认归入此栏，默认全部未勾选、不参与代理，
- *       用户可按需勾选后点击「应用白名单」按钮放行。</li>
+ *       用户可按需勾选后点击「应用白名单」按钮放行。「恢复默认」把系统应用重置回
+ *       此栏后，它们只出现在此栏，不再出现在总览栏。</li>
  * </ol>
  *
  * <p>白名单语义（统一）：白名单是独立于分类与勾选的布尔状态（whitelisted），任何分类移动
@@ -70,7 +72,8 @@ import java.util.Set;
  * <p>状态同步机制：所有分类/勾选操作都通过 {@link AppClassificationViewModel} 修改
  * {@link AppClassificationStore}（持久化），随后 ViewModel 重算四栏快照并通过
  * {@link AppClassificationViewModel.Listener} 回调本 Activity 刷新全部四栏，
- * 保证"总览栏 = 全部应用（含系统应用与已归类应用）"的不变量始终成立。
+ * 保证"分类互斥：每个应用只出现在一个分栏，各分栏显示严格由分类推导"的
+ * 不变量始终成立。
  *
  * <p>交互覆盖：多选与批量分类、全选/反选、长按快捷菜单（移回总览/移入分类）、
  * 顶部搜索框、各栏计数徽标、空状态提示、Snackbar 式撤销（Toast + Undo 按钮）、
@@ -519,7 +522,7 @@ public class AppClassificationActivity extends Activity
 
         // 操作提示
         TextView hint = new TextView(this);
-        hint.setText("总览显示全部应用（含系统应用）。勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
+        hint.setText("总览仅显示未归类的应用。勾选应用后，用列表右上角的悬浮按钮分流到「代理」或「不代理」。未分类的应用不会进入代理。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setTextColor(Color.parseColor("#888888"));
         hint.setPadding(dp(16), dp(4), dp(16), dp(4));
@@ -1412,6 +1415,8 @@ public class AppClassificationActivity extends Activity
      *
      * <p>判定依据为扫描缓存中 system=true 的应用集合；分类统一重置为 SYSTEM，
      * 勾选与白名单状态保留（白名单独立于分类，任何移动都不清除）。
+     * 分类互斥：重置后系统应用只出现在「系统应用」栏，不再出现在总览栏
+     * （各分栏显示严格由分类推导，见 {@link AppClassificationViewModel}）。
      * 操作前弹确认对话框，操作后提供 Snackbar 撤销（恢复每个应用移动前的分类）。
      */
     private void onResetSystemDefaults() {
@@ -1432,14 +1437,17 @@ public class AppClassificationActivity extends Activity
         // 白名单与勾选状态独立于分类，移动时已被 Store 保留，撤销无需额外还原。
         final Map<String, AppClassificationStore.Category> oldCategories = new HashMap<>();
         AppClassificationStore store = AppClassificationStore.getInstance(this);
-        // 收集所有 system=true 的应用包名（含已在系统应用栏的，撤销时统一还原）
+        // 收集所有 system=true 的应用包名（含已在系统应用栏的，撤销时统一还原）。
+        // 注意：不能从 state.overview 收集——分类互斥后系统应用只出现在
+        // state.systemApps 分栏，总览栏不再包含它们；且扫描缓存中可能存在
+        // 尚无快照记录的系统应用。因此直接以扫描缓存（AppScanner 的 system 标志）
+        // 为准收集，与 viewModel.resetSystemAppsToDefault() 的判定依据一致。
         List<String> systemPkgs = new ArrayList<>();
-        AppClassificationViewModel.UiState state = viewModel.getLastState();
-        if (state != null) {
-            java.util.Set<String> seen = new java.util.HashSet<>();
-            for (AppClassificationViewModel.AppItem item : state.overview) {
-                if (item.system && seen.add(item.packageName)) {
-                    systemPkgs.add(item.packageName);
+        Map<String, AppScanner.AppEntry> scanInfo = viewModel.getScanInfoCache();
+        if (scanInfo != null) {
+            for (Map.Entry<String, AppScanner.AppEntry> e : scanInfo.entrySet()) {
+                if (e.getValue() != null && e.getValue().system) {
+                    systemPkgs.add(e.getKey());
                 }
             }
         }
