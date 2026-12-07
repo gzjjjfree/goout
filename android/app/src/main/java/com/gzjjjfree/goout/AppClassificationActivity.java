@@ -694,7 +694,7 @@ public class AppClassificationActivity extends Activity
     private LinearLayout buildEmptyState(String title, String desc) {
         LinearLayout empty = new LinearLayout(this);
         empty.setOrientation(LinearLayout.VERTICAL);
-        empty.setGravity(Gravity.CENTER);
+        empty.setGravity(Gravity.CENTER_HORIZONTAL);
         empty.setVisibility(View.GONE);
 
         TextView t = new TextView(this);
