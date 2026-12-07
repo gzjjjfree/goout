@@ -1354,7 +1354,10 @@ public class AppClassificationActivity extends Activity
         }
 
         viewModel.assignToCategory(pkgs, category);
+        // 移动完成后彻底重置多选状态：取消所有复选框勾选、清空已选应用集合，
+        // 保证列表刷新后 UI 状态与底层数据模型一致，避免重复处理同一批应用。
         viewModel.clearSelection();
+        viewModel.clearChecked();
         updateSelectionUi();
 
         final List<String> movedPkgs = pkgs;
@@ -1392,7 +1395,10 @@ public class AppClassificationActivity extends Activity
         }
 
         viewModel.moveToOverview(pkgs);
+        // 移动完成后彻底重置多选状态：取消所有复选框勾选、清空已选应用集合，
+        // 保证列表刷新后 UI 状态与底层数据模型一致，避免重复处理同一批应用。
         viewModel.clearSelection();
+        viewModel.clearChecked();
         updateSelectionUi();
 
         final List<String> movedPkgs = pkgs;
@@ -1463,6 +1469,10 @@ public class AppClassificationActivity extends Activity
             showToast("所有系统应用已在「系统应用」栏");
             return;
         }
+        // 移动完成后彻底重置多选状态：取消所有复选框勾选、清空已选应用集合，
+        // 保证列表刷新后 UI 状态与底层数据模型一致，避免重复处理同一批应用。
+        viewModel.clearSelection();
+        viewModel.clearChecked();
         updateSelectionUi();
 
         final Map<String, AppClassificationStore.Category> snapshot = oldCategories;
