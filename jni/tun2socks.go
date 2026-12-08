@@ -164,7 +164,9 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 // StopTun2Socks stops the tun2socks engine.
 //
 // 同样通过 engineMu 串行化，避免与并发 StartTun2Socks 交错执行而破坏引擎全局状态。
-func StopTun2Socks() {
+// 返回 true 表示引擎确实被停止（或本来就没运行），false 表示 Stop 过程中发生 panic
+// 且引擎状态不确定。调用方可据此决定是否继续启动新引擎。
+func StopTun2Socks() bool {
 	enabled := logEnabled.Load()
 	if enabled {
 		log.Println("[Tun2Socks] Stopping tun2socks engine...")
@@ -177,12 +179,14 @@ func StopTun2Socks() {
 		if enabled {
 			log.Println("[Tun2Socks] StopTun2Socks called but engine not running; ignoring")
 		}
-		return
+		return true
 	}
 
+	var stopErr error
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
+				stopErr = fmt.Errorf("tun2socks engine.Stop panic: %v", r)
 				if enabled {
 					log.Printf("[Tun2Socks] Stop panic recovered: %v", r)
 				}
@@ -191,8 +195,25 @@ func StopTun2Socks() {
 		engine.Stop()
 	}()
 
+	// 无论 Stop 是否 panic，都标记引擎为未运行（保守策略：
+	// 若 Stop panic，引擎可能处于半停止状态，标记为未运行让下次 Start 重新初始化）。
 	engineRun = false
+	if stopErr != nil {
+		if enabled {
+			log.Printf("[Tun2Socks] Stop completed with error: %v", stopErr)
+		}
+		return false
+	}
 	if enabled {
 		log.Println("[Tun2Socks] tun2socks engine stopped.")
 	}
+	return true
+}
+
+// IsEngineRunning 返回 tun2socks 引擎当前是否处于运行状态。
+// 供调用方在重启引擎前验证旧引擎已停止。
+func IsEngineRunning() bool {
+	engineMu.Lock()
+	defer engineMu.Unlock()
+	return engineRun
 }

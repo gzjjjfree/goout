@@ -325,6 +325,8 @@ public final class AppClassificationViewModel {
 
     private void emitState(UiState state) {
         lastState = state;
+        // 检查 listener 是否为 null：Activity 销毁后 listener 被置 null，
+        // 此时不应再回调 UI（避免访问已销毁的 Activity）。
         Listener l = listener;
         if (l != null) {
             l.onStateChanged(state);
@@ -617,8 +619,18 @@ public final class AppClassificationViewModel {
         emitState(buildState(false, null));
     }
 
-    /** 释放后台线程池（Activity/页面销毁时调用）。 */
+    /** 释放后台线程池（Activity/页面销毁时调用）。
+     *  等待正在执行的扫描任务完成（最多 5 秒），避免 Activity 销毁后
+     *  回调仍触发访问已销毁的 UI。 */
     public void shutdown() {
         scanExecutor.shutdown();
+        try {
+            if (!scanExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                scanExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            scanExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 }

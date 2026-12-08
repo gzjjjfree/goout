@@ -41,6 +41,12 @@ var (
 	// 由 ui/dashboard.go 的"静默运行"开关通过 SetLogEnabled 切换，
 	// 状态持久化在 config_save.json 的 log_enabled 字段中。
 	logEnabled atomic.Bool
+
+	// managerReady 标记 V2rayManager 单例是否已完成初始化。
+	// logWriter.Write 优先检查此标志：若 manager 已就绪，直接走 addLog 路径；
+	// 否则进入 earlyLogs 缓冲。消除 globalManager 赋值与 earlyLogs 消费之间的
+	// 时序窗口（避免日志在 manager 初始化完成后仍被错误缓冲）。
+	managerReady atomic.Bool
 )
 
 // SetLogEnabled 设置全局日志开关。切换后立即生效，无需重启。
@@ -83,18 +89,26 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 	line := string(p)
 	trimmed := strings.TrimSpace(line)
 	if trimmed != "" {
-		earlyMu.Lock()
-		if globalManager != nil {
+		// 优先检查 managerReady：若 manager 已就绪，直接走 addLog 路径，
+		// 避免进入 earlyLogs 缓冲（消除时序窗口）。
+		if managerReady.Load() {
 			globalManager.addLog("%s", trimmed)
-		} else {
-			if len(earlyLogs) >= 500 {
-				// 复制底层数组后再截断，避免与 GetManager 中的并发读取共享同一底层数组
-				buf := make([]string, 499)
-				copy(buf, earlyLogs[len(earlyLogs)-499:])
-				earlyLogs = buf
-			}
-			earlyLogs = append(earlyLogs, trimmed)
+			return len(p), nil
 		}
+		earlyMu.Lock()
+		// 双重检查：获取锁后再次确认 managerReady，防止在加锁期间 manager 完成初始化。
+		if managerReady.Load() {
+			earlyMu.Unlock()
+			globalManager.addLog("%s", trimmed)
+			return len(p), nil
+		}
+		if len(earlyLogs) >= 500 {
+			// 复制底层数组后再截断，避免与 GetManager 中的并发读取共享同一底层数组
+			buf := make([]string, 499)
+			copy(buf, earlyLogs[len(earlyLogs)-499:])
+			earlyLogs = buf
+		}
+		earlyLogs = append(earlyLogs, trimmed)
 		earlyMu.Unlock()
 	}
 
@@ -225,6 +239,9 @@ func GetManager(onLog func(string)) *V2rayManager {
 		// 初始化时同步日志开关到 service / jni 包内部副本。
 		service.SetServiceLogEnabled(logEnabled.Load())
 		jni.SetLogEnabled(logEnabled.Load())
+		// 标记 manager 已就绪：logWriter.Write 优先检查此标志，
+		// 消除 globalManager 赋值与 earlyLogs 消费之间的时序窗口。
+		managerReady.Store(true)
 	})
 	// 使用 atomic.Value 原子更新回调，避免与 emitLog 的竞态。
 	// atomic.Value.Store 要求类型一致，因此始终存储 func(string) 类型。
@@ -235,7 +252,7 @@ func GetManager(onLog func(string)) *V2rayManager {
 	earlyMu.Lock()
 	if len(earlyLogs) > 0 {
 		for _, l := range earlyLogs {
-			globalManager.addLogUnfiltered("%s", l)
+			globalManager.addLog("%s", l)
 		}
 		earlyLogs = nil
 	}
@@ -267,18 +284,6 @@ func (m *V2rayManager) emitLog(msg string) {
 	}
 }
 
-func (m *V2rayManager) emitLogUnfiltered(msg string) {
-	// emitLogUnfiltered 与 emitLog 行为一致：都通过 atomic.Value 读取回调。
-	// 保留此方法是为了语义清晰（"unfiltered" 指不经过日志过滤管道），
-	// 但底层回调存储机制相同。
-	if !logEnabled.Load() {
-		return
-	}
-	if fn := m.getOnLog(); fn != nil {
-		fn(msg)
-	}
-}
-
 // logAndEmit 写入内存缓存与 UI 回调
 func (m *V2rayManager) logAndEmit(msg string) {
 	// 静默运行：短路内存缓存追加与 UI 回调，避免环形缓冲堆积与重绘开销。
@@ -289,16 +294,6 @@ func (m *V2rayManager) logAndEmit(msg string) {
 	m.appendLogLocked(msg)
 	m.logMu.Unlock()
 	m.emitLog(msg)
-}
-
-func (m *V2rayManager) logAndEmitUnfiltered(msg string) {
-	if !logEnabled.Load() {
-		return
-	}
-	m.logMu.Lock()
-	m.appendLogLocked(msg)
-	m.logMu.Unlock()
-	m.emitLogUnfiltered(msg)
 }
 
 func (m *V2rayManager) appendLogLocked(msg string) {
@@ -318,13 +313,6 @@ func (m *V2rayManager) addLog(format string, args ...any) {
 		return
 	}
 	m.logAndEmit(fmt.Sprintf(format, args...))
-}
-
-func (m *V2rayManager) addLogUnfiltered(format string, args ...any) {
-	if !logEnabled.Load() {
-		return
-	}
-	m.logAndEmitUnfiltered(fmt.Sprintf(format, args...))
 }
 
 // initLogHandler 初始化并注册 v2ray 日志 handler。幂等设计：

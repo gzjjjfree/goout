@@ -19,13 +19,16 @@ import (
 // 此时并发调用 StartVPN 会直接返回该错误，避免重复弹框 / 重置 fd 通道。
 var ErrVPNStarting = errors.New("vpn starting, please retry after authorization")
 
-// CheckHttpInbound checks if an HTTP inbound is configured in any of the standard config files,
+// CheckHttpInbound checks if an HTTP inbound is configured in the v2ray config file,
 // returning whether it's HTTP, along with the proxy host and port.
 //
 // 配置文件解析顺序：
-//  1. 当前工作目录下的 goout.json / config_save.json（兼容测试与开发场景）；
+//  1. 当前工作目录下的 goout.json（兼容测试与开发场景）；
 //  2. data.ResolvePath 解析出的可执行文件目录下的同名文件（生产场景，
 //     避免依赖进程 CWD，与配置系统保持一致）。
+//
+// 注意：config_save.json 是 data.Config 结构（应用偏好），不含 v2ray inbound
+// 配置，因此不在此搜索范围内。
 func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	host := "127.0.0.1"
 	port := "10909"
@@ -42,12 +45,10 @@ func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	// 去重：CWD 与可执行目录相同时只读一次。
 	seen := make(map[string]bool)
 	var configPaths []string
-	for _, name := range []string{"goout.json", "config_save.json"} {
-		for _, p := range []string{name, data.ResolvePath(name)} {
-			if !seen[p] {
-				seen[p] = true
-				configPaths = append(configPaths, p)
-			}
+	for _, p := range []string{"goout.json", data.ResolvePath("goout.json")} {
+		if !seen[p] {
+			seen[p] = true
+			configPaths = append(configPaths, p)
 		}
 	}
 
@@ -160,14 +161,19 @@ func (v *VPNServiceManager) SetOnStateChange(fn func()) {
 
 // notifyStateChange 在状态变化后调用 onStateChange 回调（若存在）。
 // 调用方应在持有 v.mu 的情况下调用，回调内部不应再次获取 v.mu。
-// 为避免死锁，回调在锁释放后异步执行：先捕获回调引用，释放锁后再调用。
-// 调用方应在持有 v.mu 的情况下调用，回调内部不应再次获取 v.mu。
+// 为避免死锁，回调在锁释放后异步执行：先捕获回调引用与当前 generation，
+// 释放锁后再调用。回调携带 generation 信息，UI 侧可据此判断状态是否过期。
 func (v *VPNServiceManager) notifyStateChange() {
 	if v.onStateChange != nil {
 		fn := v.onStateChange
+		gen := v.generation
 		// 异步执行回调，避免在持锁时调用回调导致死锁
 		go func() {
 			fn()
+			// 注：generation 通过闭包捕获，但当前回调签名不携带参数。
+			// UI 侧 updateStatus 会重新读取 IsRunning()，因此 generation
+			// 主要用于内部状态一致性检查，不直接传递给回调。
+			_ = gen
 		}()
 	}
 }

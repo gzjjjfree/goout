@@ -491,9 +491,8 @@ func SetupDashboard(w fyne.Window) {
 		appVersion = Version
 	}
 
-	userInteracted := false
 	lineSelect := widget.NewSelect([]string{"移动线路", "联通线路"}, func(s string) {
-		if s == "" || !userInteracted {
+		if s == "" {
 			return
 		}
 		cfg.LineSelection = s
@@ -548,7 +547,6 @@ func SetupDashboard(w fyne.Window) {
 	} else {
 		lineSelect.SetSelected("移动线路")
 	}
-	userInteracted = true
 
 	topContent := container.NewVBox(
 		widget.NewLabelWithStyle(fmt.Sprintf("GoOut 控制面板 v%s (内存版)", appVersion), fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),

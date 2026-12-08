@@ -21,15 +21,17 @@ public class GoOutVpnService extends VpnService {
     public static final int REQUEST_VPN_PERMISSION = 0x1001;
 
     private ParcelFileDescriptor mInterface;
-    private static GoOutVpnService sInstance;
-    private static String currentSocksAddr = "127.0.0.1:10909";
+    private static volatile GoOutVpnService sInstance;
+    // volatile 保证 JNI 调用（非主线程）与主线程之间的可见性。
+    private static volatile String currentSocksAddr = "127.0.0.1:10909";
 
     // 需要进入代理（VPN）的 APP 包名列表（例如 "com.tencent.mm"）。
     // 通过 setProxyApps 设置，在 startVpn 中循环调用 addAllowedApplication。
     // 列表为空时表示代理全部应用（不限制）。
     // 注意：白名单变更不会自动重建 TUN（Android VpnService 的 allowedApplications
     // 在 establish() 时固定），需用户停止并重启 VPN 后生效（见设计文档 §5.2）。
-    private static List<String> proxyApps = new ArrayList<>();
+    // volatile 保证 JNI 调用（非主线程）与主线程之间的可见性。
+    private static volatile List<String> proxyApps = new ArrayList<>();
 
     static {
         try {

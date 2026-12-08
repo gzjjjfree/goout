@@ -40,13 +40,6 @@ func SetProxyApps(packageNames []string) error {
 	return nil
 }
 
-// InstalledApp 表示一个已安装的应用（非 Android 平台为空类型）。
-type InstalledApp struct {
-	Name    string `json:"name"`
-	Package string `json:"package"`
-	System  bool   `json:"system"`
-}
-
 // GetInstalledApps 在非 Android 平台返回空列表。
 func GetInstalledApps() ([]InstalledApp, error) {
 	return []InstalledApp{}, nil

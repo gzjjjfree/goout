@@ -805,6 +805,23 @@ func updateAndroidFD(fd int) {
 	go func() {
 		emitLog("[Android-VPN] tun2socks goroutine START: stopping old, starting new on fd=%d socks=%s", fd, socksToUse)
 		jni.StopTun2Socks()
+		// 验证旧引擎已停止后再启动新引擎，避免在同一 fd 上重复启动导致未定义行为。
+		if jni.IsEngineRunning() {
+			emitLog("[Android-VPN] WARNING: tun2socks engine still running after StopTun2Socks; attempting force stop")
+			jni.StopTun2Socks()
+			if jni.IsEngineRunning() {
+				err := fmt.Errorf("tun2socks engine failed to stop; aborting restart on fd=%d", fd)
+				emitLog("[Android-VPN] %v", err)
+				if v.isActiveForGeneration(startGen) {
+					v.mu.Lock()
+					v.active = false
+					v.notifyStateChange()
+					v.mu.Unlock()
+				}
+				v.reportTunDone(err)
+				return
+			}
+		}
 		if err := jni.StartTun2Socks(fd, v.tunIP, v.gateway, socksToUse); err != nil {
 			emitLog("[Android-VPN] Failed to start tun2socks with real FD=%d: %v", fd, err)
 			if v.isActiveForGeneration(startGen) {

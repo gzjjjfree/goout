@@ -643,22 +643,27 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 
 	outboundTab := container.NewBorder(addOutboundBtn, nil, nil, nil, container.NewVScroll(outboundsContainer))
 
-	routingMap, _ := rawCfg["routing"].(map[string]interface{})
-	if routingMap == nil {
-		routingMap = make(map[string]interface{})
-		rawCfg["routing"] = routingMap
+	// 通过 rawCfg["routing"] 统一访问，避免局部变量重赋值导致闭包捕获过期引用。
+	// 每次需要 routing map 时都从 rawCfg 重新获取，确保始终指向当前有效对象。
+	getRoutingMap := func() map[string]interface{} {
+		rm, _ := rawCfg["routing"].(map[string]interface{})
+		if rm == nil {
+			rm = make(map[string]interface{})
+			rawCfg["routing"] = rm
+		}
+		return rm
 	}
 
 	domainStrategyEntry := widget.NewEntry()
-	if ds, ok := routingMap["domainStrategy"].(string); ok {
+	if ds, ok := getRoutingMap()["domainStrategy"].(string); ok {
 		domainStrategyEntry.SetText(ds)
 	}
 	domainStrategyEntry.OnChanged = func(s string) {
-		routingMap["domainStrategy"] = s
+		getRoutingMap()["domainStrategy"] = s
 	}
 
 	hasBalancer := false
-	if lst, ok := routingMap["balancers"].([]interface{}); ok {
+	if lst, ok := getRoutingMap()["balancers"].([]interface{}); ok {
 		for _, item := range lst {
 			if bMap, ok := item.(map[string]interface{}); ok {
 				if bMap["tag"] == "cdn-balancer-proxy" {
@@ -669,7 +674,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		}
 	}
 	if !hasBalancer {
-		routingMap["balancers"] = []interface{}{
+		getRoutingMap()["balancers"] = []interface{}{
 			map[string]interface{}{
 				"tag":      "cdn-balancer-proxy",
 				"selector": []interface{}{"cdn-"},
@@ -681,8 +686,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	rulesContainer := container.NewVBox()
 	var updateRulesUI func()
 	getRulesList := func() []interface{} {
-		if routingMap["rules"] != nil {
-			if list, ok := routingMap["rules"].([]interface{}); ok {
+		rm := getRoutingMap()
+		if rm["rules"] != nil {
+			if list, ok := rm["rules"].([]interface{}); ok {
 				return list
 			}
 		}
@@ -774,7 +780,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				lst := getRulesList()
 				if idx >= 0 && idx < len(lst) {
 					lst = append(lst[:idx], lst[idx+1:]...)
-					routingMap["rules"] = lst
+					getRoutingMap()["rules"] = lst
 					updateRulesUI()
 				}
 			})
@@ -783,7 +789,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				lst := getRulesList()
 				if idx > 0 && idx < len(lst) {
 					lst[idx-1], lst[idx] = lst[idx], lst[idx-1]
-					routingMap["rules"] = lst
+					getRoutingMap()["rules"] = lst
 					updateRulesUI()
 				}
 			})
@@ -794,7 +800,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				lst := getRulesList()
 				if idx >= 0 && idx < len(lst)-1 {
 					lst[idx+1], lst[idx] = lst[idx], lst[idx+1]
-					routingMap["rules"] = lst
+					getRoutingMap()["rules"] = lst
 					updateRulesUI()
 				}
 			})
@@ -875,7 +881,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			"outboundTag": "direct",
 		}
 		lst = append(lst, newR)
-		routingMap["rules"] = lst
+		getRoutingMap()["rules"] = lst
 		updateRulesUI()
 	})
 
@@ -1113,12 +1119,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			updateInboundsUI()
 			updateOutboundsUI()
 
-			routingMap, _ = rawCfg["routing"].(map[string]interface{})
-			if routingMap == nil {
-				routingMap = make(map[string]interface{})
-				rawCfg["routing"] = routingMap
-			}
-			if ds, ok := routingMap["domainStrategy"].(string); ok {
+			// 恢复默认后重新获取 routing map（可能已被替换为新对象）
+			rm := getRoutingMap()
+			if ds, ok := rm["domainStrategy"].(string); ok {
 				domainStrategyEntry.SetText(ds)
 			} else {
 				domainStrategyEntry.SetText("")

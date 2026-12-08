@@ -231,10 +231,20 @@ jobs:
           )
 
           cp "$OUTDEX/classes.dex" "$MERGED_DEX"
-          strings "$MERGED_DEX" | grep -q "GoOutVpnService"
-          strings "$MERGED_DEX" | grep -q "GoOutActivity"
-          strings "$MERGED_DEX" | grep -q "AppClassificationActivity"
-          strings "$MERGED_DEX" | grep -q "AppClassificationStore"
+          # 使用 dexdump 验证类是否存在（比 strings|grep 更可靠）
+          DEXDUMP="$BUILD_TOOLS_DIR/dexdump"
+          if [ -x "$DEXDUMP" ]; then
+            "$DEXDUMP" "$MERGED_DEX" | grep -q "Class descriptor.*GoOutVpnService"
+            "$DEXDUMP" "$MERGED_DEX" | grep -q "Class descriptor.*GoOutActivity"
+            "$DEXDUMP" "$MERGED_DEX" | grep -q "Class descriptor.*AppClassificationActivity"
+            "$DEXDUMP" "$MERGED_DEX" | grep -q "Class descriptor.*AppClassificationStore"
+          else
+            # 回退到 strings 验证（dexdump 不可用时）
+            strings "$MERGED_DEX" | grep -q "GoOutVpnService"
+            strings "$MERGED_DEX" | grep -q "GoOutActivity"
+            strings "$MERGED_DEX" | grep -q "AppClassificationActivity"
+            strings "$MERGED_DEX" | grep -q "AppClassificationStore"
+          fi
 
           # 5. 解码 APK、注入 VpnService 清单声明并替换 classes.dex
           DECODED_DIR="$WORK_DIR/decoded"

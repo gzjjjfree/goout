@@ -24,21 +24,16 @@ import java.util.Set;
  * AppClassificationStore 单元测试（Robolectric + AndroidJUnit4）。
  *
  * <p>覆盖场景：
- * <ul>
- *   <li>分类互斥：一个应用同一时刻只属于一个分类</li>
- *   <li>白名单语义：所有 whitelisted=true 的应用包名并集（独立于分类，任何移动都不清除）</li>
- *   <li>勾选（checked）只是临时选中状态，不等于白名单</li>
- *   <li>卸载清理：pruneMissingApps 删除残留记录</li>
- *   <li>新安装应用自动登记（syncAfterScan）</li>
- *   <li>持久化：进程重启后状态不丢失（通过重新读取 SharedPreferences 验证）</li>
- * </ul>
+ * <li>分类互斥：一个应用同一时刻只属于一个分类</li>
+ * <li>白名单语义：所有 whitelisted=true 的应用包名并集（独立于分类，任何移动都不清除）</li>
+ * <li>勾选（checked）是 ViewModel 内存临时状态，不在 Store 中持久化</li>
+ * <li>卸载清理：syncAfterScan 删除残留记录</li>
+ * <li>新安装应用自动登记（syncAfterScan）</li>
+ * <li>持久化：进程重启后状态不丢失（通过重新读取 SharedPreferences 验证）</li>
  *
- * <p>运行方式（需要 Android Gradle 工程或 Robolectric 配置）：
- * <pre>
- * ./gradlew testDebugUnitTest --tests "*AppClassificationStoreTest*"
- * </pre>
- * 当前项目无 Gradle 工程，这些测试作为参考实现保留，
- * 供后续引入独立 Android 工程时直接使用。
+ * <p>注意：当前数据模型中 AppRecord 只有 category/whitelisted/firstSeen/lastSeen 字段，
+ * 没有 checked 字段。勾选状态由 AppClassificationViewModel 在内存中维护，
+ * 退出界面后清空，不做持久化。
  */
 @RunWith(AndroidJUnit4.class)
 public class AppClassificationStoreTest {
@@ -55,42 +50,40 @@ public class AppClassificationStoreTest {
     }
 
     @Test
-    public void testSetCategoryAndChecked() {
+    public void testSetCategoryAndWhitelisted() {
         store.setCategory("com.example.app", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.example.app", true);
+        store.setWhitelisted("com.example.app", true);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.example.app");
         assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.MAYBE_PROXY, rec.category);
-        assertTrue(rec.checked);
+        assertTrue(rec.whitelisted);
     }
 
     @Test
     public void testCategoryMutualExclusion() {
         store.setCategory("com.example.app", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.example.app", true);
+        store.setWhitelisted("com.example.app", true);
 
         // 移入另一分类：分类被覆盖（互斥）
         store.setCategory("com.example.app", AppClassificationStore.Category.NEVER_PROXY);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.example.app");
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
-        // 勾选状态保留（移入非 UNCLASSIFIED 分类时不清除）
-        assertTrue(rec.checked);
+        // 白名单状态保留（白名单独立于分类，任何移动都不清除）
+        assertTrue(rec.whitelisted);
     }
 
     @Test
-    public void testMoveToOverviewPreservesCheckedAndWhitelisted() {
+    public void testMoveToOverviewPreservesWhitelisted() {
         store.setCategory("com.example.app", AppClassificationStore.Category.SYSTEM);
-        store.setChecked("com.example.app", true);
         store.setWhitelisted("com.example.app", true);
 
-        // 移回总览：只改变分类，保留 checked 与 whitelisted
+        // 移回总览：只改变分类，保留 whitelisted
         store.setCategory("com.example.app", AppClassificationStore.Category.UNCLASSIFIED);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.example.app");
         assertEquals(AppClassificationStore.Category.UNCLASSIFIED, rec.category);
-        assertTrue("移回总览后 checked 必须保留", rec.checked);
         assertTrue("移回总览后 whitelisted 必须保留（白名单独立于分类）", rec.whitelisted);
         assertTrue("移回总览后应用必须仍在白名单中", store.computeWhitelist().contains("com.example.app"));
     }
@@ -122,17 +115,6 @@ public class AppClassificationStoreTest {
     }
 
     @Test
-    public void testCheckedDoesNotAffectWhitelist() {
-        // checked 只是临时选中状态，不等于白名单
-        store.setCategory("com.x", AppClassificationStore.Category.MAYBE_PROXY);
-        store.setChecked("com.x", true);
-        // 不设置 whitelisted（默认 false）
-
-        Set<String> whitelist = store.computeWhitelist();
-        assertTrue(whitelist.isEmpty());
-    }
-
-    @Test
     public void testPruneMissingApps() {
         store.setCategory("com.installed", AppClassificationStore.Category.MAYBE_PROXY);
         store.setCategory("com.uninstalled", AppClassificationStore.Category.SYSTEM);
@@ -161,14 +143,14 @@ public class AppClassificationStoreTest {
 
         assertTrue(newlySeen.contains("com.sysapp"));
         AppClassificationStore.AppRecord rec = store.getRecord("com.sysapp");
+        assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.SYSTEM, rec.category);
-        assertFalse(rec.checked); // 系统应用默认未勾选
+        assertFalse(rec.whitelisted); // 系统应用默认未加入白名单
     }
 
     @Test
     public void testPersistenceAcrossRestarts() {
         store.setCategory("com.persist", AppClassificationStore.Category.NEVER_PROXY);
-        store.setChecked("com.persist", true);
         store.setWhitelisted("com.persist", true);
 
         // 模拟进程重启：获取新的 store 实例（单例，但 SharedPreferences 已持久化）
@@ -177,7 +159,6 @@ public class AppClassificationStoreTest {
         AppClassificationStore.AppRecord rec = store2.getRecord("com.persist");
         assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.NEVER_PROXY, rec.category);
-        assertTrue(rec.checked);
         assertTrue("whitelisted 必须持久化", rec.whitelisted);
     }
 
@@ -198,17 +179,6 @@ public class AppClassificationStoreTest {
         // 未参与批量的应用保持原分类
         assertEquals(AppClassificationStore.Category.UNCLASSIFIED, store.getRecord("com.a3").category);
 
-        // 批量勾选（checked 只是临时选中状态，不影响白名单）
-        Map<String, Boolean> checks = new java.util.HashMap<>();
-        checks.put("com.a1", true);
-        checks.put("com.a2", true);
-        store.setCheckedBatch(checks);
-
-        assertTrue(store.getRecord("com.a1").checked);
-        assertTrue(store.getRecord("com.a2").checked);
-        // checked 不影响白名单
-        assertTrue(store.computeWhitelist().isEmpty());
-
         // 批量设置白名单
         Map<String, Boolean> whitelists = new java.util.HashMap<>();
         whitelists.put("com.a1", true);
@@ -222,13 +192,13 @@ public class AppClassificationStoreTest {
     }
 
     @Test
-    public void testSetCheckedOnUnclassifiedIsAllowed() {
-        // 总览栏（UNCLASSIFIED）应用也允许勾选（checked 是每栏独立的临时选中状态）
+    public void testSetWhitelistedOnUnclassifiedIsAllowed() {
+        // 总览栏（UNCLASSIFIED）应用也允许加入白名单（白名单独立于分类）
         store.setCategory("com.unc", AppClassificationStore.Category.UNCLASSIFIED);
-        store.setChecked("com.unc", true);
+        store.setWhitelisted("com.unc", true);
 
         AppClassificationStore.AppRecord rec = store.getRecord("com.unc");
-        assertTrue(rec.checked);
+        assertTrue(rec.whitelisted);
     }
 
     @Test
@@ -292,7 +262,7 @@ public class AppClassificationStoreTest {
         assertNotNull(rec);
         assertEquals(AppClassificationStore.Category.MAYBE_PROXY, rec.category);
         assertTrue("扫描重同步后 whitelisted 必须保留", rec.whitelisted);
-        assertTrue(store.computeWhitelist().contains("com.scan"));
+        assertTrue("扫描重同步后应用必须仍在白名单中", store.computeWhitelist().contains("com.scan"));
     }
 
     @Test

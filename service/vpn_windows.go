@@ -91,13 +91,6 @@ func SetProxyApps(packageNames []string) error {
 	return nil
 }
 
-// InstalledApp 表示一个已安装的应用（非 Android 平台为空类型）。
-type InstalledApp struct {
-	Name    string `json:"name"`
-	Package string `json:"package"`
-	System  bool   `json:"system"`
-}
-
 // GetInstalledApps 在 Windows 上返回空列表。
 func GetInstalledApps() ([]InstalledApp, error) {
 	return []InstalledApp{}, nil
@@ -140,7 +133,12 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	isHttp, host, port := CheckHttpInbound(socksAddr)
 	if isHttp {
-		proxyServerValue = fmt.Sprintf("%s:%s", host, port)
+		// 校验 host/port 非空且格式合法，避免构造出无效代理地址。
+		if host == "" || port == "" {
+			v.emitLog("[Windows-SystemProxy] Invalid HTTP inbound host/port (host=%q port=%q), falling back to SOCKS address", host, port)
+		} else {
+			proxyServerValue = fmt.Sprintf("%s:%s", host, port)
+		}
 	}
 
 	// 对 proxyServerValue 进行 PowerShell 单引号转义，防止命令注入。
