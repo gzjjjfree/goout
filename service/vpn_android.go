@@ -380,7 +380,7 @@ static void androidOpenAppClassification(uintptr_t envPtr, uintptr_t activityPtr
     JNIEnv *env = (JNIEnv *)envPtr;
     jobject activity = (jobject)activityPtr;
     if (!env || !activity) {
-        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidOpenAppClassification: invalid env=%p or activity=%p", envPtr, activityPtr);
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidOpenAppClassification: invalid env=%lx or activity=%lx", envPtr, activityPtr);
         return;
     }
     goout_cache_jvm_and_activity(env, activity);
@@ -550,13 +550,6 @@ func OpenAppClassification() error {
 		emitLog("[Android-VPN] OpenAppClassification failed: %v", err)
 	}
 	return err
-}
-
-// InstalledApp 表示一个已安装的应用。
-type InstalledApp struct {
-	Name    string `json:"name"`
-	Package string `json:"package"`
-	System  bool   `json:"system"`
 }
 
 // GetInstalledApps 通过 JNI 获取已安装应用列表（名称+包名）。
