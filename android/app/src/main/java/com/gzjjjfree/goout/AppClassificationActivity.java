@@ -702,6 +702,9 @@ public class AppClassificationActivity extends Activity
         t.setText(title);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         t.setTextColor(Color.parseColor("#999999"));
+        t.setGravity(Gravity.CENTER_HORIZONTAL);
+        t.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         empty.addView(t);
 
         TextView d = new TextView(this);
@@ -709,6 +712,9 @@ public class AppClassificationActivity extends Activity
         d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         d.setTextColor(Color.parseColor("#BBBBBB"));
         d.setPadding(0, dp(4), 0, 0);
+        d.setGravity(Gravity.CENTER_HORIZONTAL);
+        d.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         empty.addView(d);
 
         return empty;
