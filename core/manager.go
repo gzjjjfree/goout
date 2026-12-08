@@ -28,6 +28,12 @@ var (
 	globalLogFile *os.File
 	logFileMu     sync.Mutex
 
+	// 日志文件轮转参数：goout.log 超过 maxLogFileSize 时轮转为 goout.log.1，
+	// 避免长时间运行后文件无限增长。轮转在 logWriter.Write 内检查（持 logFileMu），
+	// 与 CloseLog 互斥，保证不会在写入中途切换文件句柄。
+	maxLogFileSize int64 = 10 * 1024 * 1024 // 10 MB
+	logFileName           = "goout.log"
+
 	// logEnabled 是全局日志开关（atomic.Bool，无锁读取，热路径零开销）。
 	// false = 静默运行：从数据源头切断日志产生——文件写入、内存缓存、
 	// UI 回调推送、v2ray handler 全部短路，避免字符串拼接、格式化、
@@ -66,6 +72,11 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 	defer w.mu.Unlock()
 
 	if w.file != nil {
+		// 轮转检查：文件超过上限时先轮转（goout.log → goout.log.1），
+		// 再写入新文件。轮转与 CloseLog 共用 logFileMu，互斥安全。
+		if info, statErr := w.file.Stat(); statErr == nil && info.Size() >= maxLogFileSize {
+			rotateLogFile(w)
+		}
 		_, _ = w.file.Write(p)
 	}
 
@@ -104,6 +115,33 @@ func SetupLogCapture() {
 	log.SetOutput(writer)
 }
 
+// rotateLogFile 将当前日志文件轮转为 logFileName.1 并重新打开新文件。
+// 调用方必须持有 logFileMu（Write 与 CloseLog 均满足）。
+// 轮转失败时保持原文件继续写入，不影响日志功能。
+func rotateLogFile(w *logWriter) {
+	logFileMu.Lock()
+	defer logFileMu.Unlock()
+
+	if w.file == nil || w.file != globalLogFile {
+		return
+	}
+
+	// 关闭旧文件句柄，将旧内容移到 .1（覆盖上一轮的 .1）。
+	_ = w.file.Sync()
+	_ = w.file.Close()
+	_ = os.Rename(logFileName, logFileName+".1")
+
+	// 重新打开新文件；失败则置 nil，后续写入仅进内存缓存。
+	newFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		globalLogFile = nil
+		w.file = nil
+		return
+	}
+	globalLogFile = newFile
+	w.file = newFile
+}
+
 func CloseLog() {
 	logFileMu.Lock()
 	defer logFileMu.Unlock()
@@ -123,6 +161,10 @@ type V2rayManager struct {
 	instance   *v2core.Instance
 	isRunning  bool
 	logHandler *uiLogHandler
+
+	// handlerRegistered 保证 v2log.RegisterHandler 全局仅注册一次，
+	// 防止 Start/CheckConfig 重复注册导致同一条日志被放大输出 N 次。
+	handlerRegistered bool
 
 	closing   bool
 	closingCh chan struct{}
@@ -285,11 +327,20 @@ func (m *V2rayManager) addLogUnfiltered(format string, args ...any) {
 	m.logAndEmitUnfiltered(fmt.Sprintf(format, args...))
 }
 
+// initLogHandler 初始化并注册 v2ray 日志 handler。幂等设计：
+// 重复调用不会重复注册（v2log.RegisterHandler 是追加语义，
+// 同一 handler 注册 N 次会导致每条日志被处理 N 次，造成日志放大）。
 func (m *V2rayManager) initLogHandler() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handlerRegistered {
+		return
+	}
 	m.logHandler = &uiLogHandler{
 		onLog: m.logAndEmit,
 	}
 	v2log.RegisterHandler(m.logHandler)
+	m.handlerRegistered = true
 }
 
 // GetLogs 获取内存中的日志缓存
@@ -397,14 +448,19 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 
 	m.emitLog("V2Ray core in-memory instance started successfully.")
 
-	if m.logHandler != nil {
-		v2log.RegisterHandler(m.logHandler)
-	}
+	// 注意：不再在此重复注册 logHandler。handler 已在 GetManager →
+	// initLogHandler 中全局注册一次，重复注册会导致日志放大。
 
 	return nil
 }
 
-// Stop 关闭 V2Ray 内存实例
+// Stop 关闭 V2Ray 内存实例。
+//
+// 同步语义：调用方在返回前等待实例真正关闭完成（最长 10 秒超时），
+// 确保返回后 v2ray 不再产生任何日志（消除异步关闭期间的尾部日志泄漏），
+// 且入站端口已释放，下次 Start 不会因端口占用失败。
+// 超时后放弃等待并返回，closingCh 由后台 goroutine 在 Close 完成后关闭，
+// Start 侧的 closing 等待逻辑会兜底处理端口未释放的情况。
 func (m *V2rayManager) Stop() error {
 	m.mu.Lock()
 	if !m.isRunning {
@@ -418,7 +474,8 @@ func (m *V2rayManager) Stop() error {
 
 	inst := m.instance
 	m.closing = true
-	m.closingCh = make(chan struct{})
+	closingCh := make(chan struct{})
+	m.closingCh = closingCh
 	m.instance = nil
 	m.isRunning = false
 	m.mu.Unlock()
@@ -426,37 +483,34 @@ func (m *V2rayManager) Stop() error {
 	m.emitLog("Stopping V2Ray core in-memory instance...")
 
 	if inst == nil {
-		close(m.closingCh)
+		close(closingCh)
 		m.emitLog("V2Ray core in-memory instance stopped.")
 		return nil
 	}
 
+	done := make(chan error, 1)
 	go func() {
-		defer close(m.closingCh)
 		defer func() {
 			if r := recover(); r != nil {
-				m.emitLog(fmt.Sprintf("V2Ray instance close panic recovered: %v", r))
+				done <- fmt.Errorf("close panic: %v", r)
 			}
 		}()
-
-		done := make(chan error, 1)
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					done <- fmt.Errorf("close panic: %v", r)
-				}
-			}()
-			done <- inst.Close()
-		}()
-		select {
-		case err := <-done:
-			if err != nil {
-				m.emitLog(fmt.Sprintf("V2Ray instance close warning: %v", err))
-			}
-		case <-time.After(10 * time.Second):
-			m.emitLog("V2Ray instance close timed out after 10s; proceeding with shutdown")
-		}
+		done <- inst.Close()
 	}()
+
+	select {
+	case err := <-done:
+		close(closingCh)
+		if err != nil {
+			m.emitLog(fmt.Sprintf("V2Ray instance close warning: %v", err))
+		} else {
+			m.emitLog("V2Ray core in-memory instance stopped.")
+		}
+	case <-time.After(10 * time.Second):
+		// 超时：放弃等待并返回。closingCh 保持打开，直到后台 Close 完成；
+		// Start 侧检测到 closing=true 时会等待 closingCh（最多 5s）兜底。
+		m.emitLog("V2Ray instance close timed out after 10s; proceeding with shutdown")
+	}
 
 	return nil
 }
@@ -501,11 +555,8 @@ func (m *V2rayManager) checkConfigInMemory(configJSON []byte) (err error) {
 	}
 	effectiveConfig := ensureV2rayLogEnabled(testConfig)
 
-	defer func() {
-		if m.logHandler != nil {
-			v2log.RegisterHandler(m.logHandler)
-		}
-	}()
+	// 注意：CheckConfig 使用临时实例，不应触碰全局 handler 注册。
+	// 原 defer 中的重复 RegisterHandler 已移除（会导致日志放大）。
 
 	checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer checkCancel()

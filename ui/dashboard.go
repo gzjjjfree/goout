@@ -472,11 +472,12 @@ func SetupDashboard(w fyne.Window) {
 		if err := data.SaveConfig("config_save.json", cfg); err != nil {
 			log.Printf("[Dashboard] 保存日志开关失败: %v", err)
 		}
-		// 关闭日志时清空 UI 日志框，避免残留旧日志造成误解。
-		if !logEnabled {
-			clearLogQueue()
-			v2rayMgr.ClearLogs()
-		}
+		// 无论开启还是关闭日志，都清空 UI 日志框与内存缓冲：
+		// - 关闭时清空：避免残留旧日志造成误解；
+		// - 开启时防御性清空：确保重新开启后不会把关闭期间残留的
+		//   旧数据（或异步关闭尾部的日志）重新渲染出来。
+		clearLogQueue()
+		v2rayMgr.ClearLogs()
 	})
 	silentCheck.SetChecked(!cfg.LogEnabled)
 
