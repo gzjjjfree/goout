@@ -694,7 +694,8 @@ public class AppClassificationActivity extends Activity
     private LinearLayout buildEmptyState(String title, String desc) {
         LinearLayout empty = new LinearLayout(this);
         empty.setOrientation(LinearLayout.VERTICAL);
-        empty.setGravity(Gravity.CENTER_HORIZONTAL);
+        // 空状态提示（"暂无应用"等）在列表区域内水平+垂直完全居中显示
+        empty.setGravity(Gravity.CENTER);
         empty.setVisibility(View.GONE);
 
         TextView t = new TextView(this);
