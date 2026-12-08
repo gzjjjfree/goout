@@ -424,6 +424,11 @@ func resetFDReadyChannel() {
 // emitLog 通过 activeVPN 的 onLog 回调把消息推入 UI 日志栏（若回调存在）。
 // 同时保留 Go 标准 log 输出，确保 goout.log 文件仍记录完整日志。
 func emitLog(format string, args ...any) {
+	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化、
+	// 不写 goout.log、不触发回调，从源头切断日志产生。
+	if !isServiceLogEnabled() {
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	log.Printf("%s", msg)
 	androidMu.Lock()

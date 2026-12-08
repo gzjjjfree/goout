@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gzjjjfree/goout/data"
+	"github.com/gzjjjfree/goout/jni"
 	"github.com/gzjjjfree/goout/service"
 	v2core "github.com/gzjjjfree/v5-result"
 	v2log "github.com/gzjjjfree/v5-result/common/log"
@@ -26,7 +27,28 @@ var (
 	earlyMu       sync.Mutex
 	globalLogFile *os.File
 	logFileMu     sync.Mutex
+
+	// logEnabled 是全局日志开关（atomic.Bool，无锁读取，热路径零开销）。
+	// false = 静默运行：从数据源头切断日志产生——文件写入、内存缓存、
+	// UI 回调推送、v2ray handler 全部短路，避免字符串拼接、格式化、
+	// 时间戳获取、序列化等开销。默认 true（与历史行为一致）。
+	// 由 ui/dashboard.go 的"静默运行"开关通过 SetLogEnabled 切换，
+	// 状态持久化在 config_save.json 的 log_enabled 字段中。
+	logEnabled atomic.Bool
 )
+
+// SetLogEnabled 设置全局日志开关。切换后立即生效，无需重启。
+// 同时同步到 service / jni 包内部副本，避免 service → core、jni → core 的循环导入。
+func SetLogEnabled(enabled bool) {
+	logEnabled.Store(enabled)
+	service.SetServiceLogEnabled(enabled)
+	jni.SetLogEnabled(enabled)
+}
+
+// IsLogEnabled 原子读取当前日志开关状态。
+func IsLogEnabled() bool {
+	return logEnabled.Load()
+}
 
 type logWriter struct {
 	file *os.File
@@ -34,6 +56,12 @@ type logWriter struct {
 }
 
 func (w *logWriter) Write(p []byte) (n int, err error) {
+	// 静默运行：在源头短路——不写文件、不 TrimSpace、不进入内存缓存、
+	// 不触发 UI 回调。直接返回，避免任何字符串处理与 I/O 开销。
+	if !logEnabled.Load() {
+		return len(p), nil
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -119,6 +147,11 @@ func (h *uiLogHandler) Handle(msg v2log.Message) {
 	if msg == nil {
 		return
 	}
+	// 静默运行：在 v2ray 日志 handler 入口短路——不做类型断言、
+	// 不获取时间戳、不调用 msg.String()（序列化开销），直接丢弃。
+	if !logEnabled.Load() {
+		return
+	}
 	// 只保留访问日志（AccessMessage），过滤掉通用诊断日志 ([Info], [Warning] 等 GeneralMessage)。
 	if _, ok := msg.(*v2log.AccessMessage); !ok {
 		return
@@ -147,6 +180,9 @@ func GetManager(onLog func(string)) *V2rayManager {
 		service.SetGlobalServiceLogHook(func(msg string) {
 			globalManager.addLog("%s", msg)
 		})
+		// 初始化时同步日志开关到 service / jni 包内部副本。
+		service.SetServiceLogEnabled(logEnabled.Load())
+		jni.SetLogEnabled(logEnabled.Load())
 	})
 	// 使用 atomic.Value 原子更新回调，避免与 emitLog 的竞态。
 	// atomic.Value.Store 要求类型一致，因此始终存储 func(string) 类型。
@@ -180,6 +216,10 @@ func (m *V2rayManager) getOnLog() func(string) {
 }
 
 func (m *V2rayManager) emitLog(msg string) {
+	// 静默运行：短路 UI 回调推送，避免向 logChan 投递消息与触发刷新。
+	if !logEnabled.Load() {
+		return
+	}
 	if fn := m.getOnLog(); fn != nil {
 		fn(msg)
 	}
@@ -189,6 +229,9 @@ func (m *V2rayManager) emitLogUnfiltered(msg string) {
 	// emitLogUnfiltered 与 emitLog 行为一致：都通过 atomic.Value 读取回调。
 	// 保留此方法是为了语义清晰（"unfiltered" 指不经过日志过滤管道），
 	// 但底层回调存储机制相同。
+	if !logEnabled.Load() {
+		return
+	}
 	if fn := m.getOnLog(); fn != nil {
 		fn(msg)
 	}
@@ -196,6 +239,10 @@ func (m *V2rayManager) emitLogUnfiltered(msg string) {
 
 // logAndEmit 写入内存缓存与 UI 回调
 func (m *V2rayManager) logAndEmit(msg string) {
+	// 静默运行：短路内存缓存追加与 UI 回调，避免环形缓冲堆积与重绘开销。
+	if !logEnabled.Load() {
+		return
+	}
 	m.logMu.Lock()
 	m.appendLogLocked(msg)
 	m.logMu.Unlock()
@@ -203,6 +250,9 @@ func (m *V2rayManager) logAndEmit(msg string) {
 }
 
 func (m *V2rayManager) logAndEmitUnfiltered(msg string) {
+	if !logEnabled.Load() {
+		return
+	}
 	m.logMu.Lock()
 	m.appendLogLocked(msg)
 	m.logMu.Unlock()
@@ -221,10 +271,17 @@ func (m *V2rayManager) appendLogLocked(msg string) {
 }
 
 func (m *V2rayManager) addLog(format string, args ...any) {
+	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化。
+	if !logEnabled.Load() {
+		return
+	}
 	m.logAndEmit(fmt.Sprintf(format, args...))
 }
 
 func (m *V2rayManager) addLogUnfiltered(format string, args ...any) {
+	if !logEnabled.Load() {
+		return
+	}
 	m.logAndEmitUnfiltered(fmt.Sprintf(format, args...))
 }
 
@@ -300,8 +357,11 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 
 	effectiveConfig := ensureV2rayLogEnabled(configJSON)
 
-	// 在启动 V2Ray 核心时将完整配置输出到日志栏
-	m.emitLog("=== V2Ray Config 开始 ===\n" + formatConfigForLog(effectiveConfig) + "\n=== V2Ray Config 结束 ===")
+	// 在启动 V2Ray 核心时将完整配置输出到日志栏。
+	// 静默运行时跳过 formatConfigForLog（JSON 序列化开销）与字符串拼接。
+	if logEnabled.Load() {
+		m.emitLog("=== V2Ray Config 开始 ===\n" + formatConfigForLog(effectiveConfig) + "\n=== V2Ray Config 结束 ===")
+	}
 	m.emitLog("Starting V2Ray core in-memory instance...")
 
 	var instance *v2core.Instance

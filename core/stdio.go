@@ -44,6 +44,11 @@ func drainPipe(r *os.File) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 支持较长的单行日志
 	for scanner.Scan() {
+		// 静默运行：在管道读取入口短路——不读取行内容、不 TrimSpace、
+		// 不进入 log.Print 路径，避免字符串处理与 I/O 开销。
+		if !IsLogEnabled() {
+			continue
+		}
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
 			continue

@@ -140,6 +140,11 @@ func SetupDashboard(w fyne.Window) {
 	var lastRenderedText string
 
 	flushLogsToUI := func(force bool) {
+		// 静默运行：短路 UI 刷新——不读取 logChan、不拼接文本、
+		// 不触发 SetText/ScrollToBottom，避免重绘开销。
+		if !core.IsLogEnabled() {
+			return
+		}
 		var batch []string
 		for {
 			select {
@@ -202,15 +207,10 @@ func SetupDashboard(w fyne.Window) {
 
 	var v2rayMgr *core.V2rayManager
 	onLog := func(msg string) {
-		// lowerMsg := strings.ToLower(msg)
-		// if strings.Contains(lowerMsg, "stopping v2ray") ||
-		// 	strings.Contains(lowerMsg, "instance stopped") ||
-		// 	strings.Contains(lowerMsg, "core closing") ||
-		// 	strings.Contains(lowerMsg, "instance close") ||
-		// 	strings.Contains(lowerMsg, "closed network connection") ||
-		// 	strings.Contains(lowerMsg, "failed to read udp msg") {
-		// 	return
-		// }
+		// 静默运行：短路 UI 推送——不向 logChan 投递消息、不触发刷新调度。
+		if !core.IsLogEnabled() {
+			return
+		}
 		select {
 		case logChan <- msg:
 			scheduleFlush()
@@ -461,6 +461,25 @@ func SetupDashboard(w fyne.Window) {
 		v2rayMgr.ClearLogs()
 	})
 
+	// 静默运行开关：控制日志输出开启/关闭，降低 Android 耗电与资源消耗。
+	// 初始值从持久化配置读取（默认开启，与历史行为一致）。
+	// 切换后立即生效：同步到 core/service/jni 内部开关，并持久化到 config_save.json。
+	silentCheck := widget.NewCheck("静默运行（关闭日志）", func(checked bool) {
+		// checked=true 表示用户选择"静默运行"，即日志关闭。
+		logEnabled := !checked
+		core.SetLogEnabled(logEnabled)
+		cfg.LogEnabled = logEnabled
+		if err := data.SaveConfig("config_save.json", cfg); err != nil {
+			log.Printf("[Dashboard] 保存日志开关失败: %v", err)
+		}
+		// 关闭日志时清空 UI 日志框，避免残留旧日志造成误解。
+		if !logEnabled {
+			clearLogQueue()
+			v2rayMgr.ClearLogs()
+		}
+	})
+	silentCheck.SetChecked(!cfg.LogEnabled)
+
 	appVersion := Version
 	if app := fyne.CurrentApp(); app != nil {
 		if ver := app.Metadata().Version; ver != "" && ver != "0.0.0" {
@@ -535,6 +554,7 @@ func SetupDashboard(w fyne.Window) {
 		statusLabel,
 		container.NewHBox(v2rayBtn, vpnBtn, configBtn),
 		container.NewHBox(widget.NewLabel("线路选择:"), lineSelect),
+		container.NewHBox(silentCheck),
 		widget.NewSeparator(),
 		container.NewBorder(nil, nil, widget.NewLabel("日志:"), clearBtn, nil),
 	)

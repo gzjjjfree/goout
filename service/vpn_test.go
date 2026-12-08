@@ -160,6 +160,10 @@ func TestVPNServiceManager_SetTunIP(t *testing.T) {
 }
 
 func TestVPNServiceManager_EmitLog_OnLogCallback(t *testing.T) {
+	// 确保日志开关开启，否则 emitLog 会在源头短路。
+	SetServiceLogEnabled(true)
+	defer SetServiceLogEnabled(false)
+
 	var mu sync.Mutex
 	var logs []string
 	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", func(msg string) {
@@ -181,6 +185,10 @@ func TestVPNServiceManager_EmitLog_OnLogCallback(t *testing.T) {
 }
 
 func TestVPNServiceManager_EmitLog_GlobalHookOverridesOnLog(t *testing.T) {
+	// 确保日志开关开启，否则 emitLog 会在源头短路。
+	SetServiceLogEnabled(true)
+	defer SetServiceLogEnabled(false)
+
 	var mu sync.Mutex
 	var globalLogs []string
 	var onLogLogs []string

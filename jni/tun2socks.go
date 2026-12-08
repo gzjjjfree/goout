@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xjasonlyu/tun2socks/v2/engine"
 )
@@ -28,7 +29,23 @@ var (
 	proxyCtx    context.Context
 	proxyCancel context.CancelFunc
 	proxyMutex  sync.Mutex
+
+	// logEnabled 是 jni 包内部的日志开关副本（atomic.Bool）。
+	// 由 core 包在初始化/切换时通过 SetLogEnabled 同步，
+	// 避免 jni → core 的循环导入。false 时日志调用在源头短路。
+	logEnabled atomic.Bool
 )
+
+// SetLogEnabled 同步日志开关到 jni 包内部副本。
+// 由 core 包在初始化/切换时调用，避免循环导入。
+func SetLogEnabled(enabled bool) {
+	logEnabled.Store(enabled)
+}
+
+// IsLogEnabled 原子读取 jni 包内部日志开关。
+func IsLogEnabled() bool {
+	return logEnabled.Load()
+}
 
 func InitProxyContext() {
 	proxyMutex.Lock()
@@ -65,13 +82,19 @@ var (
 // 所有引擎调用通过 engineMu 串行化，避免 Android 路径下 updateAndroidFD 的
 // goroutine 与 StopVPN 的 StopTun2Socks 交错执行 Insert/Start/Stop 而破坏引擎全局状态。
 func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
-	log.Printf("[Tun2Socks] StartTun2Socks called: fd=%d, tun=%s, gateway=%s, socks=%s", fd, tunAddr, gateway, socksServer)
+	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化。
+	enabled := logEnabled.Load()
+	if enabled {
+		log.Printf("[Tun2Socks] StartTun2Socks called: fd=%d, tun=%s, gateway=%s, socks=%s", fd, tunAddr, gateway, socksServer)
+	}
 
 	engineMu.Lock()
 	defer engineMu.Unlock()
 
 	if engineRun {
-		log.Printf("[Tun2Socks] StartTun2Socks called but engine already running; ignoring")
+		if enabled {
+			log.Printf("[Tun2Socks] StartTun2Socks called but engine already running; ignoring")
+		}
 		return nil
 	}
 
@@ -94,7 +117,9 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 		proxyURL = "socks5://" + proxyURL
 	}
 
-	log.Printf("[Tun2Socks] Inserting engine config: Device=%s, Proxy=%s", deviceStr, proxyURL)
+	if enabled {
+		log.Printf("[Tun2Socks] Inserting engine config: Device=%s, Proxy=%s", deviceStr, proxyURL)
+	}
 
 	// engine.Insert / engine.Start 在错误设备（如 Android 上 fd=-1 时构造出的
 	// tun://tun0）上可能 panic。用 recover 将 panic 转为 error 返回，避免冒泡到
@@ -130,7 +155,9 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 	}
 
 	engineRun = true
-	log.Println("[Tun2Socks] tun2socks engine started successfully.")
+	if enabled {
+		log.Println("[Tun2Socks] tun2socks engine started successfully.")
+	}
 	return nil
 }
 
@@ -138,25 +165,34 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 //
 // 同样通过 engineMu 串行化，避免与并发 StartTun2Socks 交错执行而破坏引擎全局状态。
 func StopTun2Socks() {
-	log.Println("[Tun2Socks] Stopping tun2socks engine...")
+	enabled := logEnabled.Load()
+	if enabled {
+		log.Println("[Tun2Socks] Stopping tun2socks engine...")
+	}
 
 	engineMu.Lock()
 	defer engineMu.Unlock()
 
 	if !engineRun {
-		log.Println("[Tun2Socks] StopTun2Socks called but engine not running; ignoring")
+		if enabled {
+			log.Println("[Tun2Socks] StopTun2Socks called but engine not running; ignoring")
+		}
 		return
 	}
 
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("[Tun2Socks] Stop panic recovered: %v", r)
+				if enabled {
+					log.Printf("[Tun2Socks] Stop panic recovered: %v", r)
+				}
 			}
 		}()
 		engine.Stop()
 	}()
 
 	engineRun = false
-	log.Println("[Tun2Socks] tun2socks engine stopped.")
+	if enabled {
+		log.Println("[Tun2Socks] tun2socks engine stopped.")
+	}
 }

@@ -144,6 +144,11 @@ type Config struct {
 	RoutingBypass   []string `json:"routing_bypass"`
 	LineSelection   string   `json:"line_selection"`
 	ProxyApps       []string `json:"proxy_apps"`
+	// LogEnabled 控制日志输出开关（主界面"静默运行"开关）。
+	// true = 日志开启（默认，与历史行为一致）；false = 静默运行，
+	// 从数据源头切断日志产生（文件写入、内存缓存、UI 推送全部短路）。
+	// 持久化在 config_save.json 中，重启后保持用户选择。
+	LogEnabled bool `json:"log_enabled"`
 }
 
 func getWritableDir(subPath ...string) string {
@@ -208,6 +213,7 @@ func newDefaultConfig() *Config {
 		RoutingBypass:   []string{"10.0.0.0/8", "192.168.0.0/16"},
 		LineSelection:   "移动线路",
 		ProxyApps:       []string{},
+		LogEnabled:      true, // 默认开启日志，与历史行为一致
 	}
 }
 

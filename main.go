@@ -13,6 +13,14 @@ import (
 func main() {
 	// 1. 先重定向 home + chdir（这样下面打开日志时 CWD 已是可写目录）
 	data.SetupV2rayHome()
+
+	// 2. 从持久化配置读取日志开关，同步到 core 全局开关。
+	//    默认开启（与历史行为一致）；用户上次选择"静默运行"则关闭。
+	cfg, _ := data.LoadConfig("config_save.json")
+	if cfg != nil {
+		core.SetLogEnabled(cfg.LogEnabled)
+	}
+
 	core.SetupLogCapture()
 
 	core.InstallStdioCapture() // ← 加这一行：在启动 V2Ray / tun2socks 之前，把 stdout/stderr 注入日志栏

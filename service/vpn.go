@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gzjjjfree/goout/data"
 	"github.com/gzjjjfree/goout/util"
@@ -76,6 +77,11 @@ func CheckHttpInbound(socksAddr string) (bool, string, string) {
 var (
 	serviceLogHookMu     sync.Mutex
 	globalServiceLogHook func(string)
+
+	// serviceLogEnabled 是 service 包内部的日志开关副本（atomic.Bool）。
+	// 由 core.GetManager 在初始化时通过 SetServiceLogEnabled 同步，
+	// 避免 service → core 的循环导入。false 时 emitLog 在源头短路。
+	serviceLogEnabled atomic.Bool
 )
 
 // SetGlobalServiceLogHook 设置全局服务日志钩子（例如接入 core.V2rayManager.addLog 统一过滤与缓存）
@@ -83,6 +89,17 @@ func SetGlobalServiceLogHook(fn func(string)) {
 	serviceLogHookMu.Lock()
 	globalServiceLogHook = fn
 	serviceLogHookMu.Unlock()
+}
+
+// SetServiceLogEnabled 同步日志开关到 service 包内部副本。
+// 由 core 包在初始化/切换时调用，避免循环导入。
+func SetServiceLogEnabled(enabled bool) {
+	serviceLogEnabled.Store(enabled)
+}
+
+// isServiceLogEnabled 原子读取 service 包内部日志开关。
+func isServiceLogEnabled() bool {
+	return serviceLogEnabled.Load()
 }
 
 // darwinProxyBackup 记录单个网络服务上用户原有的代理配置，
@@ -198,6 +215,11 @@ func (v *VPNServiceManager) IsRunning() bool {
 // emitLog 通过全局日志钩子或 onLog 回调把消息推入统一日志系统与 UI 日志栏。
 // 同时保留 Go 标准 log 输出，确保 goout.log 文件仍记录完整日志。
 func (v *VPNServiceManager) emitLog(format string, args ...any) {
+	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化、
+	// 不写 goout.log、不触发钩子/回调，从源头切断日志产生。
+	if !isServiceLogEnabled() {
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	log.Printf("%s", msg)
 

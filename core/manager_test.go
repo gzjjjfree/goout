@@ -81,6 +81,10 @@ func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
 
 // TestAccessMessageFiltering 验证 uiLogHandler 只放行 AccessMessage，过滤 GeneralMessage。
 func TestAccessMessageFiltering(t *testing.T) {
+	// 确保日志开关开启，否则 handler 会在入口短路。
+	SetLogEnabled(true)
+	defer SetLogEnabled(false)
+
 	var received []string
 	h := &uiLogHandler{onLog: func(msg string) { received = append(received, msg) }}
 
