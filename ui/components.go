@@ -617,3 +617,43 @@ func SecondaryButton(label string, action func()) *widget.Button {
 	b.Importance = widget.MediumImportance
 	return b
 }
+
+// ============================================================
+// 占位控件：对称布局中平衡两侧宽度
+// ============================================================
+
+// spacerWidget 固定尺寸透明占位控件（不绘制、不可交互）。
+// 用于对称布局：在 Border 布局左侧放一个与右侧控件等宽的占位，
+// 使中间区域相对容器左右对称，中间内容才能视觉居中。
+type spacerWidget struct {
+	widget.BaseWidget
+	size fyne.Size
+}
+
+// NewSpacer 创建固定尺寸占位控件。
+func NewSpacer(w, h float32) *spacerWidget {
+	s := &spacerWidget{size: fyne.NewSize(w, h)}
+	s.ExtendBaseWidget(s)
+	return s
+}
+
+// MinSize 返回固定尺寸（布局器据此分配空间）。
+func (s *spacerWidget) MinSize() fyne.Size { return s.size }
+
+// Layout 占位控件无子元素，无需布局。
+func (s *spacerWidget) Layout(fyne.Size) {}
+
+// CreateRenderer 返回空渲染器（不绘制任何内容）。
+func (s *spacerWidget) CreateRenderer() fyne.WidgetRenderer {
+	return &spacerRenderer{size: s.size}
+}
+
+type spacerRenderer struct {
+	size fyne.Size
+}
+
+func (r *spacerRenderer) Objects() []fyne.CanvasObject { return nil }
+func (r *spacerRenderer) MinSize() fyne.Size            { return r.size }
+func (r *spacerRenderer) Layout(fyne.Size)              {}
+func (r *spacerRenderer) Refresh()                      {}
+func (r *spacerRenderer) Destroy()                      {}

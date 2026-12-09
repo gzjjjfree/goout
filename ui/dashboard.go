@@ -613,13 +613,31 @@ func SetupDashboard(w fyne.Window) {
 	// 2. 控制区（按钮 + 线路 + 开关 + 主题）合并为一张卡片，减少视觉噪音；
 	// 3. 日志区包成卡片面并加内边距，与上方控制区形成清晰边界。
 
-	// 标题居中显示（TextAlignCenter），作为页面顶部视觉焦点。
+	// 标题卡片：标题保持居中显示，右侧放「帮助」按钮。
+	// 居中实现：左侧放置与帮助按钮等宽的透明占位（Spacer），使中间区域
+	// 相对卡片左右对称；标题再用 NewCenter 在剩余区域内水平垂直居中，
+	// 避免 Border 布局把标题挤向一侧或顶部对齐。
 	titleLabel := widget.NewLabelWithStyle(
 		fmt.Sprintf("GoOut 控制面板 v%s (内存版)", appVersion),
 		fyne.TextAlignCenter,
 		fyne.TextStyle{Bold: true},
 	)
-	titleCard := Card(container.NewVBox(titleLabel))
+	// 帮助按钮使用原生按钮：Fyne 原生渲染器自带正确的文字居中测量，
+	// 避免自绘控件因估算字宽导致文字偏移。
+	helpBtn := SecondaryButton("帮助", func() {
+		showHelpPanel(w, func() {
+			if mainContent != nil {
+				w.SetContent(mainContent)
+			}
+		})
+	})
+	helpSize := helpBtn.MinSize()
+	titleCard := Card(container.NewBorder(
+		nil, nil,
+		NewSpacer(helpSize.Width, helpSize.Height),
+		helpBtn,
+		container.NewCenter(titleLabel),
+	))
 
 	// 状态行与主题行同行并列：Border 布局，左侧状态文字、右侧主题下拉框。
 	statusThemeRow := container.NewBorder(nil, nil, statusLabel, themeSelect, nil)
