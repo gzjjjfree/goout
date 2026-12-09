@@ -3,7 +3,6 @@ package main
 
 import (
 	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/theme"
 	"github.com/gzjjjfree/goout/core"
 	"github.com/gzjjjfree/goout/core/statusbar"
 	"github.com/gzjjjfree/goout/data"
@@ -25,8 +24,18 @@ func main() {
 
 	core.InstallStdioCapture() // ← 加这一行：在启动 V2Ray / tun2socks 之前，把 stdout/stderr 注入日志栏
 
+	// 主题策略：默认明亮；用户可在主面板切换明亮/深暗，选择持久化到 config_save.json。
+	// Fyne v2 的变体在 app 创建时固化，运行时无法通过 SetTheme 重新计算，
+	// 因此自定义主题内部自行维护变体状态（见 ui/goout_theme.go）：
+	// 这里按上次保存的 theme_mode 初始化（空值或非法值一律回退明亮），
+	// 主面板切换时调用 ui.SetAppThemeDark() 即时生效。
+	ui.NewGoOutTheme() // 初始化全局主题单例（默认明亮）
+	if cfg != nil && cfg.ThemeMode == "dark" {
+		ui.SetAppThemeDark(true)
+	}
+
 	a := app.NewWithID("com.gzjjjfree.goout")
-	a.Settings().SetTheme(theme.LightTheme())
+	a.Settings().SetTheme(ui.NewGoOutTheme())
 	w := a.NewWindow("GoOut - 代理与系统工具")
 
 	// 注册 app 停止回调：当所有窗口关闭、ShowAndRun 即将返回时，

@@ -58,9 +58,9 @@ func showConfigCheckResultDialog(w fyne.Window, statusTitle string, configConten
 	dInfo.Show()
 }
 
-func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServiceManager) {
-	var d dialog.Dialog
-
+// showSettingsDialog 在原窗口内显示设置界面（不新开窗口）。
+// onBack 在用户点击返回键或保存完成后调用，用于恢复主面板内容。
+func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServiceManager, onBack func()) {
 	configPath := data.ResolvePath(cfg.V2RayConfigPath)
 	cfg.V2RayConfigPath = configPath
 	log.Printf("[Settings] Reading config path=%s", configPath)
@@ -129,8 +129,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	}
 
 	// 构建主设置 tab
-	mainTabContainer = container.NewVBox(
-		widget.NewLabelWithStyle("基本连接参数设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	mainTabContainer = PageContainer(
+		SectionTitle("基本连接参数设置"),
 		mainForm,
 	)
 	mainTab := mainTabContainer
@@ -146,9 +146,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	if runtime.GOOS == "android" {
 		// 占位内容：正常情况下用户看不到（OnSelected 会立即切走），
 		// 仅作为 Tab 内容的兜底展示，避免白屏闪烁。
-		proxyTab = container.NewVBox(
-			widget.NewLabelWithStyle("应用代理设置", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			widget.NewLabel("正在打开代理设置…"),
+		proxyTab = PageContainer(
+			SectionTitle("应用代理设置"),
+			HintText("正在打开代理设置…"),
 		)
 	}
 
@@ -203,7 +203,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			}
 
 			idx := i
-			delBtn := widget.NewButton("删除此入站", func() {
+			delBtn := SecondaryButton("删除此入站", func() {
 				list := getInboundsList()
 				if idx >= 0 && idx < len(list) {
 					list = append(list[:idx], list[idx+1:]...)
@@ -212,8 +212,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			})
 
-			box := container.NewVBox(
-				widget.NewLabel(fmt.Sprintf("入站 #%d", i+1)),
+			// 入站区块包成卡片面，替代原来的 Separator 分隔，建立层次。
+			box := Card(PageContainer(
+				SectionTitle(fmt.Sprintf("入站 #%d", i+1)),
 				widget.NewForm(
 					&widget.FormItem{Text: "Tag", Widget: tagEntry},
 					&widget.FormItem{Text: "Port", Widget: portEntryItem},
@@ -221,8 +222,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					&widget.FormItem{Text: "Protocol", Widget: protoEntry},
 				),
 				delBtn,
-				widget.NewSeparator(),
-			)
+			))
 
 			tagEntry.OnChanged = func(s string) { inboundMap["tag"] = s }
 			portEntryItem.OnChanged = func(s string) {
@@ -262,7 +262,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	}
 	updateInboundsUI()
 
-	addInboundBtn := widget.NewButton("增加入站", func() {
+	addInboundBtn := PrimaryButton("增加入站", func() {
 		list := getInboundsList()
 		newInbound := map[string]interface{}{
 			"tag":      "in-" + strconv.Itoa(len(list)+1),
@@ -416,7 +416,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			}
 
 			idx := i
-			delBtn := widget.NewButton("删除此出站", func() {
+			delBtn := SecondaryButton("删除此出站", func() {
 				list := getOutboundsList()
 				if idx >= 0 && idx < len(list) {
 					list = append(list[:idx], list[idx+1:]...)
@@ -425,8 +425,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			})
 
-			box := container.NewVBox(
-				widget.NewLabel(fmt.Sprintf("出站 #%d", i+1)),
+			// 出站区块包成卡片面，建立区块层次。
+			box := Card(PageContainer(
+				SectionTitle(fmt.Sprintf("出站 #%d", i+1)),
 				widget.NewForm(
 					&widget.FormItem{Text: "Tag", Widget: tagEntry},
 					&widget.FormItem{Text: "Protocol", Widget: protoEntry},
@@ -441,8 +442,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					&widget.FormItem{Text: "Mux", Widget: muxCheck},
 				),
 				delBtn,
-				widget.NewSeparator(),
-			)
+			))
 
 			tagEntry.OnChanged = func(s string) { outMap["tag"] = s }
 			protoEntry.OnChanged = func(s string) { outMap["protocol"] = s }
@@ -596,7 +596,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	}
 	updateOutboundsUI()
 
-	addOutboundBtn := widget.NewButton("增加出站", func() {
+	addOutboundBtn := PrimaryButton("增加出站", func() {
 		list := getOutboundsList()
 		newOut := map[string]interface{}{
 			"tag":      "out-" + strconv.Itoa(len(list)+1),
@@ -776,7 +776,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			ipEntry.SetText(ipStr)
 
 			idx := i
-			delBtn := widget.NewButton("删除此规则", func() {
+			delBtn := SecondaryButton("删除此规则", func() {
 				lst := getRulesList()
 				if idx >= 0 && idx < len(lst) {
 					lst = append(lst[:idx], lst[idx+1:]...)
@@ -785,7 +785,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				}
 			})
 
-			upBtn := widget.NewButton("↑ 上移一位", func() {
+			upBtn := SecondaryButton("↑ 上移一位", func() {
 				lst := getRulesList()
 				if idx > 0 && idx < len(lst) {
 					lst[idx-1], lst[idx] = lst[idx], lst[idx-1]
@@ -796,7 +796,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			if idx == 0 {
 				upBtn.Disable()
 			}
-			dnBtn := widget.NewButton("↓ 下移一位", func() {
+			dnBtn := SecondaryButton("↓ 下移一位", func() {
 				lst := getRulesList()
 				if idx >= 0 && idx < len(lst)-1 {
 					lst[idx+1], lst[idx] = lst[idx], lst[idx+1]
@@ -856,8 +856,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 				rMap["ip"] = clean
 			}
 
-			rulesContainer.Add(container.NewVBox(
-				widget.NewLabel(fmt.Sprintf("规则 #%d (type: field)", i+1)),
+			// 规则区块包成卡片面，建立区块层次。
+			rulesContainer.Add(Card(PageContainer(
+				SectionTitle(fmt.Sprintf("规则 #%d (type: field)", i+1)),
 				widget.NewForm(
 					&widget.FormItem{Text: "OutboundTag", Widget: outboundTagEntry},
 					&widget.FormItem{Text: "BalancerTag", Widget: balancerTagEntry},
@@ -867,14 +868,13 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					&widget.FormItem{Text: "IP(每行一个)", Widget: ipEntry},
 				),
 				container.NewHBox(upBtn, dnBtn, delBtn),
-				widget.NewSeparator(),
-			))
+			)))
 		}
 		rulesContainer.Refresh()
 	}
 	updateRulesUI()
 
-	addRuleBtn := widget.NewButton("增加路由(规则)", func() {
+	addRuleBtn := PrimaryButton("增加路由(规则)", func() {
 		lst := getRulesList()
 		newR := map[string]interface{}{
 			"type":        "field",
@@ -885,12 +885,12 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		updateRulesUI()
 	})
 
-	routingTab := container.NewVBox(
+	routingTab := PageContainer(
 		widget.NewForm(&widget.FormItem{Text: "DomainStrategy", Widget: domainStrategyEntry}),
-		widget.NewLabel("负载均衡器 (Balancers):"),
-		widget.NewLabel("平衡器 Tag : cdn-balancer-proxy"),
+		SectionTitle("负载均衡器 (Balancers):"),
+		HintText("平衡器 Tag : cdn-balancer-proxy"),
 		widget.NewSeparator(),
-		widget.NewLabel("分流规则 (Rules):"),
+		SectionTitle("分流规则 (Rules):"),
 		addRuleBtn,
 		rulesContainer,
 	)
@@ -946,7 +946,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	var hashMu sync.Mutex
 	var saveBtn *widget.Button
 
-	saveBtn = widget.NewButton("保存所有配置", func() {
+	saveBtn = PrimaryButton("保存所有配置", func() {
 		saveBtn.Disable()
 		saveBtn.SetText("正在检查配置...")
 
@@ -991,8 +991,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		if err != nil {
 			saveBtn.Enable()
 			saveBtn.SetText("保存所有配置")
-			if d != nil {
-				d.Hide()
+			if onBack != nil {
+				onBack() // 返回主面板
 			}
 			showConfigCheckResultDialog(
 				w,
@@ -1017,8 +1017,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		if sameHash {
 			saveBtn.Enable()
 			saveBtn.SetText("保存所有配置")
-			if d != nil {
-				d.Hide()
+			if onBack != nil {
+				onBack() // 返回主面板
 			}
 			showConfigCheckResultDialog(
 				w,
@@ -1029,9 +1029,9 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		}
 
 		// 捕获当前 UI 引用，goroutine 回调中做 nil 检查，
-		// 避免对话框已关闭/销毁后访问已释放的控件导致 panic。
+		// 避免界面已切换/销毁后访问已释放的控件导致 panic。
 		btn := saveBtn
-		dlg := d
+		back := onBack
 		win := w
 		go func(cfgBytes []byte, hashStr string) {
 			restoreUI := func() {
@@ -1040,8 +1040,8 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 						btn.Enable()
 						btn.SetText("保存所有配置")
 					}
-					if dlg != nil {
-						dlg.Hide()
+					if back != nil {
+						back() // 返回主面板
 					}
 				})
 			}
@@ -1100,7 +1100,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		}(outBytes, currentHash)
 	})
 
-	restoreDefaultBtn := widget.NewButton("恢复默认", func() {
+	restoreDefaultBtn := SecondaryButton("恢复默认", func() {
 		dialog.ShowConfirm("确认", "确定要恢复默认设置吗？这将重载原始的 goout.json 配置。", func(ok bool) {
 			if !ok {
 				return
@@ -1132,24 +1132,26 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		}, w)
 	})
 
-	bottomContainer := container.NewHBox(restoreDefaultBtn, saveBtn)
-	dialogContent := container.NewBorder(nil, bottomContainer, nil, nil, tabs)
+	// 底部操作栏：右对齐主按钮，与内容区用分隔线区分（Fyne 无 elevation）。
+	bottomContainer := container.NewVBox(
+		widget.NewSeparator(),
+		container.NewPadded(container.NewHBox(
+			restoreDefaultBtn, saveBtn,
+		)),
+	)
 
-	d = dialog.NewCustom("系统与代理设置", "关闭", dialogContent, w)
-	// 全屏显示：使用父窗口尺寸作为对话框尺寸
-	parentSize := w.Canvas().Size()
-	dialogWidth := parentSize.Width
-	dialogHeight := parentSize.Height
-	if dialogWidth <= 0 {
-		dialogWidth = 550
-	}
-	if dialogHeight <= 0 {
-		dialogHeight = 700
-	}
-	d.Resize(fyne.NewSize(dialogWidth, dialogHeight))
-	d.Show()
+	// 在原窗口内切换内容显示设置界面：Fyne 对话框始终渲染标题行（与工具栏
+	// 内标题重复），故不用对话框；直接 w.SetContent 替换主面板，返回时恢复。
+	topBar := Toolbar("系统与代理设置", func() {
+		if onBack != nil {
+			onBack()
+		}
+	})
+	dialogContent := container.NewBorder(topBar, bottomContainer, nil, nil, tabs)
 
-	// 配置加载/合并失败时提示用户（对话框已显示，避免阻塞）。
+	w.SetContent(dialogContent)
+
+	// 配置加载/合并失败时提示用户（界面已显示，避免阻塞）。
 	if configLoadWarning != nil {
 		dialog.ShowError(fmt.Errorf("加载配置时出现问题，已回退到默认配置：%v", configLoadWarning), w)
 	}

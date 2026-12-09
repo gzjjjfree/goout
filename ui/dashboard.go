@@ -133,7 +133,10 @@ func SetupDashboard(w fyne.Window) {
 	logLabel := widget.NewLabel(strings.Join(logLines, "\n"))
 	logLabel.Wrapping = fyne.TextWrapWord
 
+	// 日志滚动区设置固定最小高度：保证日志框有足够展示空间，
+	// 同时不会把整个窗口撑高（窗口高度由 w.Resize 控制）。
 	scroll := container.NewVScroll(logLabel)
+	scroll.SetMinSize(fyne.NewSize(0, 320))
 
 	logChan := make(chan string, dashboardLogChanCap)
 	var flushScheduled atomic.Bool
@@ -293,7 +296,7 @@ func SetupDashboard(w fyne.Window) {
 		})
 	})
 
-	v2rayBtn = widget.NewButton("启动 V2Ray 核心", func() {
+	v2rayBtn = PrimaryButton("启动 V2Ray 核心", func() {
 		v2rayBtn.Disable()
 		go func() {
 			defer fyne.Do(func() {
@@ -337,7 +340,7 @@ func SetupDashboard(w fyne.Window) {
 		}()
 	})
 
-	vpnBtn = widget.NewButton("启动 VPN", func() {
+	vpnBtn = PrimaryButton("启动 VPN", func() {
 		vpnBtn.Disable()
 		go func() {
 			defer fyne.Do(func() {
@@ -446,17 +449,25 @@ func SetupDashboard(w fyne.Window) {
 		}()
 	})
 
-	configBtn = widget.NewButton("设置", func() {
+	// mainContent 保存主面板内容，供设置界面返回时恢复（前向引用占位）。
+	var mainContent fyne.CanvasObject
+
+	configBtn = SecondaryButton("设置", func() {
 		if v2rayMgr.IsRunning() {
 			dialog.ShowInformation("提示", "V2Ray 运行中，无法打开设置", w)
 			return
 		}
-		showSettingsDialog(w, cfg, vpnMgr)
+		// 在原窗口内切换到设置界面（不新开窗口）；返回时恢复主面板。
+		showSettingsDialog(w, cfg, vpnMgr, func() {
+			if mainContent != nil {
+				w.SetContent(mainContent)
+			}
+		})
 	})
 
 	updateStatus()
 
-	clearBtn := widget.NewButton("清除日志", func() {
+	clearBtn := SecondaryButton("清除日志", func() {
 		clearLogQueue()
 		v2rayMgr.ClearLogs()
 	})
@@ -491,8 +502,22 @@ func SetupDashboard(w fyne.Window) {
 		appVersion = Version
 	}
 
+	// lineSelectReady 标记初始化是否完成：SetSelected 初始化时也会触发 OnChanged，
+	// 此时不应执行切换逻辑、更不应弹窗提示。只有用户主动切换线路时才弹窗。
+	lineSelectReady := false
+
 	lineSelect := widget.NewSelect([]string{"移动线路", "联通线路"}, func(s string) {
 		if s == "" {
+			return
+		}
+		// 初始化阶段（SetSelected）也会触发 OnChanged，此时不应执行切换逻辑、
+		// 更不应弹窗提示。只有用户主动切换线路时才弹窗。
+		if !lineSelectReady {
+			cfg.LineSelection = s
+			return
+		}
+		if s == cfg.LineSelection {
+			// 选择的线路与当前一致，无需切换，也不弹窗。
 			return
 		}
 		cfg.LineSelection = s
@@ -547,19 +572,73 @@ func SetupDashboard(w fyne.Window) {
 	} else {
 		lineSelect.SetSelected("移动线路")
 	}
+	// 初始化完成后才允许切换逻辑与弹窗提示生效。
+	lineSelectReady = true
 
-	topContent := container.NewVBox(
-		widget.NewLabelWithStyle(fmt.Sprintf("GoOut 控制面板 v%s (内存版)", appVersion), fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
-		statusLabel,
-		container.NewHBox(v2rayBtn, vpnBtn, configBtn),
-		container.NewHBox(widget.NewLabel("线路选择:"), lineSelect),
-		container.NewHBox(silentCheck),
-		widget.NewSeparator(),
-		container.NewBorder(nil, nil, widget.NewLabel("日志:"), clearBtn, nil),
+	// ---- 主题切换：默认明亮，用户可切换明亮/深暗 ----
+	// 设计意图：Fyne v2 的亮暗变体由 FYNE_THEME 环境变量驱动，
+	// 切换时更新该变量并调用 app.Settings().SetTheme 触发全窗口重绘；
+	// 选择持久化到 config_save.json（theme_mode），重启后保持。
+	themeSelect := widget.NewSelect([]string{"明亮", "深暗"}, func(s string) {
+		if s == "" {
+			return
+		}
+		mode := "light"
+		if s == "深暗" {
+			mode = "dark"
+		}
+		if mode == cfg.ThemeMode {
+			return // 与当前一致，无需切换
+		}
+		cfg.ThemeMode = mode
+		if err := data.SaveConfig("config_save.json", cfg); err != nil {
+			log.Printf("[Theme] 保存主题偏好失败: %v", err)
+		}
+		// 切换全局主题变体并触发全窗口重绘：
+		// SetTheme 会让 Fyne 重新向所有控件请求颜色，自定义主题按新变体返回令牌。
+		SetAppThemeDark(mode == "dark")
+		if a := fyne.CurrentApp(); a != nil {
+			a.Settings().SetTheme(a.Settings().Theme())
+		}
+	})
+	if cfg.ThemeMode == "dark" {
+		themeSelect.SetSelected("深暗")
+	} else {
+		themeSelect.SetSelected("明亮")
+	}
+
+	// ---- 视觉重构：卡片化布局（仅改结构，不动业务逻辑）----
+	// 设计意图：
+	// 1. 标题区独立成卡片，建立页面顶部焦点；
+	// 2. 控制区（按钮 + 线路 + 开关 + 主题）合并为一张卡片，减少视觉噪音；
+	// 3. 日志区包成卡片面并加内边距，与上方控制区形成清晰边界。
+
+	// 标题居中显示（TextAlignCenter），作为页面顶部视觉焦点。
+	titleLabel := widget.NewLabelWithStyle(
+		fmt.Sprintf("GoOut 控制面板 v%s (内存版)", appVersion),
+		fyne.TextAlignCenter,
+		fyne.TextStyle{Bold: true},
 	)
+	titleCard := Card(container.NewVBox(titleLabel))
 
-	content := container.NewBorder(topContent, nil, nil, nil, scroll)
+	// 状态行与主题行同行并列：Border 布局，左侧状态文字、右侧主题下拉框。
+	statusThemeRow := container.NewBorder(nil, nil, statusLabel, themeSelect, nil)
 
-	w.SetContent(content)
+	controlCard := Card(container.NewVBox(
+		statusThemeRow,
+		container.NewHBox(v2rayBtn, vpnBtn, configBtn),
+		FormRow("线路选择:", lineSelect),
+		SwitchRow("静默运行（关闭日志）", !cfg.LogEnabled, silentCheck.OnChanged),
+	))
+
+	// 日志区头部：标题 + 清除按钮一行，置于卡片内顶部。
+	logHeader := container.NewBorder(nil, nil, HintText("日志:"), clearBtn, nil)
+	logCard := Card(container.NewVBox(logHeader, scroll))
+
+	topContent := PageContainer(titleCard, controlCard)
+	// Border 布局：上方控制区固定，下方日志卡片占据剩余空间。
+	mainContent = container.NewBorder(topContent, nil, nil, nil, logCard)
+
+	w.SetContent(mainContent)
 	w.Resize(fyne.NewSize(450, 650))
 }

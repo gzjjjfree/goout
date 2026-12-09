@@ -149,6 +149,9 @@ type Config struct {
 	// 从数据源头切断日志产生（文件写入、内存缓存、UI 推送全部短路）。
 	// 持久化在 config_save.json 中，重启后保持用户选择。
 	LogEnabled bool `json:"log_enabled"`
+	// ThemeMode 控制界面主题："light"（默认明亮）或 "dark"（深暗）。
+	// 用户在主面板切换后立即生效并持久化，重启后保持选择。
+	ThemeMode string `json:"theme_mode"`
 }
 
 func getWritableDir(subPath ...string) string {
