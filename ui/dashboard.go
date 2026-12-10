@@ -101,6 +101,39 @@ func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 	return configPath, configBytes, socksPort, nil
 }
 
+func syncLineSelectionToConfig(cfg *data.Config) {
+	configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
+	cfg.V2RayConfigPath = configPath
+
+	lineSelection := strings.TrimSpace(cfg.LineSelection)
+	if lineSelection == "" {
+		lineSelection = "移动线路"
+	}
+
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		log.Printf("[LineSync] 读取配置文件失败 path=%s err=%v", configPath, err)
+		return
+	}
+	var raw map[string]interface{}
+	if json.Unmarshal(content, &raw) != nil {
+		log.Printf("[LineSync] 解析配置文件失败 path=%s", configPath)
+		return
+	}
+	if current, ok := raw["line_selection"].(string); ok && current == lineSelection {
+		return
+	}
+	raw["line_selection"] = lineSelection
+	outBytes, err := json.MarshalIndent(raw, "", "    ")
+	if err != nil {
+		log.Printf("[LineSync] 序列化配置失败 err=%v", err)
+		return
+	}
+	if err := os.WriteFile(configPath, outBytes, 0644); err != nil {
+		log.Printf("[LineSync] 写入配置文件失败 path=%s err=%v", configPath, err)
+	}
+}
+
 func SetupDashboard(w fyne.Window) {
 	cfg, err := data.LoadConfig("config_save.json")
 	if err != nil {
@@ -124,6 +157,7 @@ func SetupDashboard(w fyne.Window) {
 		// 但必须记录日志，避免配置损坏时用户毫无感知。
 		log.Printf("[Dashboard] resolveSharedV2RayConfig warning: %v", cfgErr)
 	}
+	syncLineSelectionToConfig(cfg)
 
 	var logMu sync.Mutex
 	logLines := appendBoundedLogLines(nil, []string{
