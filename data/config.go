@@ -2,6 +2,7 @@
 package data
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -81,7 +82,31 @@ func getTargetDir() string {
 	return targetDir
 }
 
-// EnsureGeositeDat 确保 geosite.dat 在运行时写入且仅写入与运行文件同目录下，并设置 v2ray.location.asset 环境变量
+// writeFileIfContentChanged 仅在目标文件内容与 content 不一致时才执行写入。
+//
+// 防闪存磨损策略（geosite.dat ~2MB，每次 Start/CheckConfig/SetupV2rayHome 都会调用）：
+//  1. 先用 os.Stat 比较长度——长度不同必然内容不同，可直接写入，省去一次读盘；
+//  2. 长度相同时读取现有文件，对两侧各计算 SHA-256 并比较哈希；
+//  3. 哈希一致 → 跳过写入（零写盘 I/O）；不一致 → 正常 WriteFile 覆盖。
+//
+// 读操作不产生 NAND 擦除损耗，磨损只来自写入路径，因此该门控在内容未变时
+// 把每次启动/校验的 ~2MB 覆写降为一次只读比对。文件不存在或读取失败时
+// 一律走写入分支（自愈语义：损坏/缺失的资源会被重新落盘）。
+func writeFileIfContentChanged(path string, content []byte) error {
+	if info, err := os.Stat(path); err == nil && info.Size() == int64(len(content)) {
+		if existing, readErr := os.ReadFile(path); readErr == nil {
+			want := sha256.Sum256(content)
+			got := sha256.Sum256(existing)
+			if want == got {
+				return nil
+			}
+		}
+	}
+	return os.WriteFile(path, content, 0644)
+}
+
+// EnsureGeositeDat 确保 geosite.dat 在运行时写入且仅写入与运行文件同目录下，并设置 v2ray.location.asset 环境变量。
+// 内容与磁盘一致时跳过写入（哈希比对，见 writeFileIfContentChanged），避免每次启动覆写 ~2MB。
 func EnsureGeositeDat() {
 	if len(embeddedGeosite) == 0 {
 		return
@@ -91,7 +116,7 @@ func EnsureGeositeDat() {
 
 	if err := os.MkdirAll(targetDir, 0755); err == nil {
 		p := filepath.Join(targetDir, "geosite.dat")
-		_ = os.WriteFile(p, embeddedGeosite, 0644)
+		_ = writeFileIfContentChanged(p, embeddedGeosite)
 	}
 
 	_ = os.Setenv("v2ray.location.asset", targetDir)
@@ -131,7 +156,7 @@ func SetLineSelectionAndWriteResult(lineSelection string) error {
 	} else {
 		dataBytes = embeddedResultJSON
 	}
-	return os.WriteFile(p, dataBytes, 0644)
+	return writeFileIfContentChanged(p, dataBytes)
 }
 
 type Config struct {
@@ -300,56 +325,146 @@ func MergeConfigTemplate(baseBytes, userBytes []byte) ([]byte, error) {
 	return json.MarshalIndent(base, "", "    ")
 }
 
+// ============================================================================
+// goout.json 模板合并模型（MergeConfigTemplate）
+//
+// 匹配规则：
+//   - 条目仅按 tag 精确匹配（map[tag] 哈希查找），绝不退化为按下标位置配对——
+//     任一侧列表发生增删时，按位置匹配会静默错配 protocol/port 等字段。
+//   - tag 未命中模板的用户条目原样透传，不做任何静默合并。
+// ============================================================================
+
+// entryPatch 描述单条配置中允许被用户修改的字段集合，由强类型结构体实现。
+// 各字段零值（nil 指针 / nil map，含 JSON null）表示"用户未提供该字段"，
+// 此时保留 base 模板值——不允许用 null 清空必需字段。
+type entryPatch interface {
+	// fields 仅返回用户实际提供的可修改字段，用于覆盖写入合并条目。
+	fields() map[string]interface{}
+}
+
+// inboundPatch 定义 inbound 条目允许被用户修改的全部字段（强类型）。
+type inboundPatch struct {
+	Tag      *string `json:"tag"`
+	Port     *int    `json:"port"`
+	Listen   *string `json:"listen"`
+	Protocol *string `json:"protocol"`
+}
+
+func (p inboundPatch) fields() map[string]interface{} {
+	out := make(map[string]interface{}, 4)
+	if p.Tag != nil {
+		out["tag"] = *p.Tag
+	}
+	if p.Port != nil {
+		out["port"] = *p.Port
+	}
+	if p.Listen != nil {
+		out["listen"] = *p.Listen
+	}
+	if p.Protocol != nil {
+		out["protocol"] = *p.Protocol
+	}
+	return out
+}
+
+// outboundPatch 定义 outbound 条目允许被用户修改的全部字段（强类型）。
+type outboundPatch struct {
+	Tag            *string                `json:"tag"`
+	Protocol       *string                `json:"protocol"`
+	Settings       map[string]interface{} `json:"settings"`
+	StreamSettings map[string]interface{} `json:"streamSettings"`
+	Mux            map[string]interface{} `json:"mux"`
+}
+
+func (p outboundPatch) fields() map[string]interface{} {
+	out := make(map[string]interface{}, 5)
+	if p.Tag != nil {
+		out["tag"] = *p.Tag
+	}
+	if p.Protocol != nil {
+		out["protocol"] = *p.Protocol
+	}
+	if p.Settings != nil {
+		out["settings"] = p.Settings
+	}
+	if p.StreamSettings != nil {
+		out["streamSettings"] = p.StreamSettings
+	}
+	if p.Mux != nil {
+		out["mux"] = p.Mux
+	}
+	return out
+}
+
+// mergeTaggedEntries 以 tag（map[tag]）精确匹配，将 userList 合并到 baseList 条目的副本上，
+// 返回合并后的列表；结果长度由用户条目数决定，与历史行为一致。
+// T 为该类条目的强类型补丁结构：base 模板的其余字段原样保留，
+// 仅以 T 中用户实际提供的字段覆盖对应模板值。
+func mergeTaggedEntries[T entryPatch](baseList, userList []interface{}) []interface{} {
+	// 建立 tag → 模板条目哈希表。非对象条目与无 tag 条目不参与匹配；
+	// tag 重复时保留首条，与旧线性扫描的 break 语义一致。
+	baseByTag := make(map[string]map[string]interface{}, len(baseList))
+	for _, item := range baseList {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		tag, _ := entry["tag"].(string)
+		if tag == "" {
+			continue
+		}
+		if _, exists := baseByTag[tag]; !exists {
+			baseByTag[tag] = entry
+		}
+	}
+
+	merged := make([]interface{}, len(userList))
+	for i, item := range userList {
+		userEntry, ok := item.(map[string]interface{})
+		if !ok {
+			// 非对象条目原样透传。
+			merged[i] = item
+			continue
+		}
+		tag, _ := userEntry["tag"].(string)
+		baseEntry, matched := baseByTag[tag] // tag=="" 时不会命中空键，自然落入下方透传分支
+		if !matched {
+			// 无同 tag 的模板条目：用户条目原样透传。绝不按数组下标兜底配对——
+			// 列表增删会让位置匹配导致 protocol/port 等字段错位。
+			merged[i] = item
+			continue
+		}
+		// 上游已将用户配置解码为泛型 map，此处经序列化往返投影到强类型补丁结构；
+		// 可修改字段类型不合法（例如 port 写成字符串）时整条透传，不把畸形值静默合入模板。
+		raw, err := json.Marshal(userEntry)
+		if err != nil {
+			merged[i] = item
+			continue
+		}
+		var patch T
+		if err := json.Unmarshal(raw, &patch); err != nil {
+			merged[i] = item
+			continue
+		}
+		newEntry := make(map[string]interface{}, len(baseEntry))
+		for k, v := range baseEntry {
+			newEntry[k] = v
+		}
+		for k, v := range patch.fields() {
+			newEntry[k] = v
+		}
+		merged[i] = newEntry
+	}
+	return merged
+}
+
+// mergeMap 将用户配置的可修改字段应用到基础模板：
+// inbounds（tag/port/listen/protocol）、outbounds（tag/protocol/settings/streamSettings/mux）；
+// 其余顶层字段直接以用户值覆盖。
 func mergeMap(base, user map[string]interface{}) {
 	if userInbounds, ok := user["inbounds"].([]interface{}); ok {
 		if baseInbounds, ok := base["inbounds"].([]interface{}); ok {
-			mergedInbounds := make([]interface{}, len(userInbounds))
-			for i, uItem := range userInbounds {
-				uMap, ok := uItem.(map[string]interface{})
-				if !ok {
-					mergedInbounds[i] = uItem
-					continue
-				}
-				tag, _ := uMap["tag"].(string)
-				var matchedBaseMap map[string]interface{}
-				for _, bItem := range baseInbounds {
-					if bMap, ok := bItem.(map[string]interface{}); ok {
-						if bTag, _ := bMap["tag"].(string); bTag == tag && tag != "" {
-							matchedBaseMap = bMap
-							break
-						}
-					}
-				}
-				if matchedBaseMap == nil && i < len(baseInbounds) {
-					if bMap, ok := baseInbounds[i].(map[string]interface{}); ok {
-						matchedBaseMap = bMap
-					}
-				}
-
-				if matchedBaseMap != nil {
-					newItem := make(map[string]interface{})
-					for k, v := range matchedBaseMap {
-						newItem[k] = v
-					}
-					// Only update modifiable fields: tag, port, listen, protocol
-					if t, exists := uMap["tag"]; exists {
-						newItem["tag"] = t
-					}
-					if p, exists := uMap["port"]; exists {
-						newItem["port"] = p
-					}
-					if l, exists := uMap["listen"]; exists {
-						newItem["listen"] = l
-					}
-					if pr, exists := uMap["protocol"]; exists {
-						newItem["protocol"] = pr
-					}
-					mergedInbounds[i] = newItem
-				} else {
-					mergedInbounds[i] = uItem
-				}
-			}
-			base["inbounds"] = mergedInbounds
+			base["inbounds"] = mergeTaggedEntries[inboundPatch](baseInbounds, userInbounds)
 		} else {
 			base["inbounds"] = user["inbounds"]
 		}
@@ -357,55 +472,7 @@ func mergeMap(base, user map[string]interface{}) {
 
 	if userOutbounds, ok := user["outbounds"].([]interface{}); ok {
 		if baseOutbounds, ok := base["outbounds"].([]interface{}); ok {
-			mergedOutbounds := make([]interface{}, len(userOutbounds))
-			for i, uItem := range userOutbounds {
-				uMap, ok := uItem.(map[string]interface{})
-				if !ok {
-					mergedOutbounds[i] = uItem
-					continue
-				}
-				tag, _ := uMap["tag"].(string)
-				var matchedBaseMap map[string]interface{}
-				for _, bItem := range baseOutbounds {
-					if bMap, ok := bItem.(map[string]interface{}); ok {
-						if bTag, _ := bMap["tag"].(string); bTag == tag && tag != "" {
-							matchedBaseMap = bMap
-							break
-						}
-					}
-				}
-				if matchedBaseMap == nil && i < len(baseOutbounds) {
-					if bMap, ok := baseOutbounds[i].(map[string]interface{}); ok {
-						matchedBaseMap = bMap
-					}
-				}
-
-				if matchedBaseMap != nil {
-					newItem := make(map[string]interface{})
-					for k, v := range matchedBaseMap {
-						newItem[k] = v
-					}
-					if t, exists := uMap["tag"]; exists {
-						newItem["tag"] = t
-					}
-					if pr, exists := uMap["protocol"]; exists {
-						newItem["protocol"] = pr
-					}
-					if us, exists := uMap["settings"]; exists {
-						newItem["settings"] = us
-					}
-					if ust, exists := uMap["streamSettings"]; exists {
-						newItem["streamSettings"] = ust
-					}
-					if mux, exists := uMap["mux"]; exists {
-						newItem["mux"] = mux
-					}
-					mergedOutbounds[i] = newItem
-				} else {
-					mergedOutbounds[i] = uItem
-				}
-			}
-			base["outbounds"] = mergedOutbounds
+			base["outbounds"] = mergeTaggedEntries[outboundPatch](baseOutbounds, userOutbounds)
 		} else {
 			base["outbounds"] = user["outbounds"]
 		}

@@ -2,12 +2,9 @@
 package core
 
 import (
-<<<<<<< ours
-=======
 	"context"
 	"errors"
 	"fmt"
->>>>>>> theirs
 	"strings"
 	"sync"
 	"testing"

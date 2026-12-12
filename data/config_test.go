@@ -42,6 +42,76 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	}
 }
 
+func TestWriteFileIfContentChanged(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "goout-writeifchanged-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	p := filepath.Join(tmpDir, "asset.dat")
+	content := []byte("geosite-like payload v1")
+
+	// 文件不存在：直接写入。
+	if err := writeFileIfContentChanged(p, content); err != nil {
+		t.Fatalf("write on missing file failed: %v", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != string(content) {
+		t.Fatalf("file content mismatch after first write: got %q err %v", got, err)
+	}
+
+	// 内容一致（长度相等 + SHA-256 相同）：必须跳过写入，mtime 不变。
+	before, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat failed: %v", err)
+	}
+	if err := writeFileIfContentChanged(p, content); err != nil {
+		t.Fatalf("skip-write call failed: %v", err)
+	}
+	after, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat after skip failed: %v", err)
+	}
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Errorf("expected write to be skipped (mtime unchanged), but file was rewritten")
+	}
+
+	// 长度相同但内容不同：哈希不一致，必须覆写。
+	changed := []byte("geosite-like payload v2") // 同长度
+	if err := writeFileIfContentChanged(p, changed); err != nil {
+		t.Fatalf("overwrite call failed: %v", err)
+	}
+	got, err = os.ReadFile(p)
+	if err != nil || string(got) != string(changed) {
+		t.Fatalf("expected overwrite with new content, got %q err %v", got, err)
+	}
+
+	// 长度不同：走 Stat 快路径直接覆写。
+	shorter := []byte("v3")
+	if err := writeFileIfContentChanged(p, shorter); err != nil {
+		t.Fatalf("size-diff write failed: %v", err)
+	}
+	got, err = os.ReadFile(p)
+	if err != nil || string(got) != string(shorter) {
+		t.Fatalf("expected content %q, got %q err %v", shorter, got, err)
+	}
+
+	// 文件损坏（读取失败路径不可模拟，但 Stat 成功 + 内容不同已覆盖）：
+	// 覆写后再次以相同内容调用应稳定跳过。
+	if err := writeFileIfContentChanged(p, shorter); err != nil {
+		t.Fatalf("second idempotent call failed: %v", err)
+	}
+	before2, _ := os.Stat(p)
+	if err := writeFileIfContentChanged(p, shorter); err != nil {
+		t.Fatalf("third idempotent call failed: %v", err)
+	}
+	after2, _ := os.Stat(p)
+	if !before2.ModTime().Equal(after2.ModTime()) {
+		t.Errorf("expected idempotent skip on repeated identical content")
+	}
+}
+
 func TestMergeConfigTemplate(t *testing.T) {
 	baseBytes := GetDefaultConfigBytes()
 	userJSON := []byte(`{
@@ -79,5 +149,113 @@ func TestMergeConfigTemplate(t *testing.T) {
 	}
 	if ib["settings"] == nil {
 		t.Errorf("expected settings field to be preserved from template")
+	}
+}
+
+// TestMergeConfigTemplateNoPositionalFallback 验证 tag 未命中时绝按下标兜底配对：
+// 用户条目必须原样透传，不得把模板首条（"gz"）的 sniffing/settings 等字段合入。
+func TestMergeConfigTemplateNoPositionalFallback(t *testing.T) {
+	baseBytes := GetDefaultConfigBytes()
+	userJSON := []byte(`{
+		"inbounds": [
+			{"tag": "custom-entry", "port": 20000, "protocol": "socks"}
+		]
+	}`)
+
+	merged, err := MergeConfigTemplate(baseBytes, userJSON)
+	if err != nil {
+		t.Fatalf("failed to merge config template: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(merged, &parsed); err != nil {
+		t.Fatalf("failed to parse merged json: %v", err)
+	}
+
+	inbounds, ok := parsed["inbounds"].([]interface{})
+	if !ok || len(inbounds) != 1 {
+		t.Fatalf("expected exactly one merged inbound, got %v", parsed["inbounds"])
+	}
+
+	ib := inbounds[0].(map[string]interface{})
+	if ib["tag"] != "custom-entry" {
+		t.Errorf("expected tag 'custom-entry', got %v", ib["tag"])
+	}
+	if ib["port"] != float64(20000) {
+		t.Errorf("expected port 20000, got %v", ib["port"])
+	}
+	if _, exists := ib["sniffing"]; exists {
+		t.Errorf("unmatched entry must pass through verbatim; template 'sniffing' field leaked via positional pairing")
+	}
+	if _, exists := ib["settings"]; exists {
+		t.Errorf("unmatched entry must pass through verbatim; template 'settings' field leaked via positional pairing")
+	}
+}
+
+// TestMergeConfigTemplateOutbounds 验证 outbounds 按 tag 精确合并：
+// 命中条目的可修改字段被用户覆盖、其余模板字段保留；未命中条目原样透传。
+func TestMergeConfigTemplateOutbounds(t *testing.T) {
+	baseBytes := GetDefaultConfigBytes()
+	userJSON := []byte(`{
+		"outbounds": [
+			{"tag": "extra-direct", "protocol": "freedom"},
+			{
+				"tag": "cdn-proxy",
+				"settings": {"vnext": [{"address": "1.2.3.4", "port": 443, "users": [{"id": "user-id"}]}]},
+				"mux": {"enabled": true}
+			}
+		]
+	}`)
+
+	merged, err := MergeConfigTemplate(baseBytes, userJSON)
+	if err != nil {
+		t.Fatalf("failed to merge config template: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(merged, &parsed); err != nil {
+		t.Fatalf("failed to parse merged json: %v", err)
+	}
+
+	outbounds, ok := parsed["outbounds"].([]interface{})
+	if !ok || len(outbounds) != 2 {
+		t.Fatalf("expected two merged outbounds, got %v", parsed["outbounds"])
+	}
+
+	// 未命中模板的条目原样透传：不得与模板首条（"cdn-proxy"）按下标错配合并。
+	extra := outbounds[0].(map[string]interface{})
+	if extra["protocol"] != "freedom" {
+		t.Errorf("expected passthrough protocol 'freedom', got %v", extra["protocol"])
+	}
+	for _, field := range []string{"settings", "streamSettings", "mux"} {
+		if _, exists := extra[field]; exists {
+			t.Errorf("unmatched outbound must pass through verbatim; template %q field leaked via positional pairing", field)
+		}
+	}
+
+	// 命中 tag 的条目：settings/mux 被用户覆盖，protocol/streamSettings 保留模板值。
+	cdn := outbounds[1].(map[string]interface{})
+	if cdn["protocol"] != "vless" {
+		t.Errorf("expected template protocol 'vless' preserved, got %v", cdn["protocol"])
+	}
+	settings, ok := cdn["settings"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected settings to be an object, got %v", cdn["settings"])
+	}
+	vnext, ok := settings["vnext"].([]interface{})
+	if !ok || len(vnext) == 0 {
+		t.Fatalf("expected overridden vnext list, got %v", settings["vnext"])
+	}
+	first := vnext[0].(map[string]interface{})
+	if first["address"] != "1.2.3.4" {
+		t.Errorf("expected overridden address '1.2.3.4', got %v", first["address"])
+	}
+	streamSettings, ok := cdn["streamSettings"].(map[string]interface{})
+	if !ok || streamSettings["network"] != "ws" {
+		t.Errorf("expected template streamSettings.network 'ws' preserved, got %v", cdn["streamSettings"])
+	}
+	mux, ok := cdn["mux"].(map[string]interface{})
+	if !ok || mux["enabled"] != true {
+		t.Errorf("expected overridden mux.enabled=true, got %v", cdn["mux"])
 	}
 }
