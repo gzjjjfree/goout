@@ -782,7 +782,7 @@ func updateAndroidFD(fd int) {
 	}
 
 	// 在持有 v.mu 的情况下同时读取 v 与其 socksAddr，确保二者属于同一个会话。
-	// 这样即使后续 StopVPN→StartVPN 覆盖了全局 activeVPN/currentSocksAddr，
+	// 这样即使后续 StopVPN→StartVPN 替换了全局 activeVPN，
 	// 本 goroutine 仍使用启动时绑定的地址，不会被后续会话污染。
 	v.mu.Lock()
 	socksToUse := v.socksAddr
@@ -942,29 +942,13 @@ func (v *VPNServiceManager) StopVPN() error {
 	return nil
 }
 
-// StartVPNWithFD 保留历史导出名以保持 ABI 兼容。
-//
-//export StartVPNWithFD
-func StartVPNWithFD(fd int, socksAddr string) {
-	emitLog("[Android-VPN] Received VpnService FD=%d (socks: %s)", fd, socksAddr)
-	if socksAddr != "" {
-		// 锁顺序约定：先 androidMu 后 v.mu（与其他路径一致）。
-		// 将 socks 地址绑定到当前 manager 实例，供 updateAndroidFD 的 goroutine 使用。
-		androidMu.Lock()
-		if activeVPN != nil {
-			activeVPN.mu.Lock()
-			activeVPN.socksAddr = socksAddr
-			activeVPN.mu.Unlock()
-		}
-		androidMu.Unlock()
-	}
-	updateAndroidFD(fd)
-}
-
 // JNI 桥接: GoOutVpnService.java 的 nativeStartVPNWithFD -> updateAndroidFD
+// socks 地址由 Go 侧单一持有(StartVPN 时绑定到 v.socksAddr,见 updateAndroidFD),
+// 不接受 Java 回传:消除双源不一致与 jstring 解析面。
+// ABI 约定:仅 android/arm64(release.yml 唯一目标),env/thiz 以 uintptr 承接指针参数。
 //
 //export Java_com_gzjjjfree_goout_GoOutVpnService_nativeStartVPNWithFD
-func Java_com_gzjjjfree_goout_GoOutVpnService_nativeStartVPNWithFD(env uintptr, thiz uintptr, fd int, socksAddrPtr uintptr) {
+func Java_com_gzjjjfree_goout_GoOutVpnService_nativeStartVPNWithFD(env uintptr, thiz uintptr, fd int) {
 	emitLog("[Android-JNI] nativeStartVPNWithFD called from Android VpnService with FD=%d", fd)
 	updateAndroidFD(fd)
 }

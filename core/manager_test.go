@@ -2,11 +2,19 @@
 package core
 
 import (
+<<<<<<< ours
+=======
+	"context"
+	"errors"
+	"fmt"
+>>>>>>> theirs
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gzjjjfree/goout/data"
+	v2core "github.com/gzjjjfree/v5-result"
 	v2log "github.com/gzjjjfree/v5-result/common/log"
 )
 
@@ -192,4 +200,151 @@ func TestV2rayManager_ConcurrentCheckConfig(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestV2rayManager_ConcurrentStartGuard 验证 Start 的 check-and-set 防重入：
+// 首个 Start 进入实例创建流程（starting=true）期间，其余并发调用必须立即得到
+// ErrStartInProgress，而不是各自创建实例造成双实例/引用覆盖；失败后状态复位，
+// 后续 Start 仍可再次通过检查进入创建流程（允许重试）。通过注入受控的
+// startV2rayInstance 实现确定性验证，不依赖真实 v5-result 核心的启动时序。
+func TestV2rayManager_ConcurrentStartGuard(t *testing.T) {
+	mgr := GetManager(func(msg string) {})
+	defer func() {
+		mgr.onLogVal.Store(func(string) {})
+	}()
+
+	orig := startV2rayInstance
+	release := make(chan struct{})
+	startedCh := make(chan struct{})
+	var createMu sync.Mutex
+	createdCount := 0
+	firstNotified := false
+	startV2rayInstance = func(ctx context.Context, cfg []byte, timeout time.Duration) (*v2core.Instance, error) {
+		createMu.Lock()
+		createdCount++
+		isFirst := createdCount == 1 && !firstNotified
+		if isFirst {
+			firstNotified = true
+		}
+		createMu.Unlock()
+		if isFirst {
+			close(startedCh)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, fmt.Errorf("injected start failure")
+	}
+	defer func() { startV2rayInstance = orig }()
+
+	const goroutines = 6
+	errCh := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() { errCh <- mgr.Start([]byte(`{}`)) }()
+	}
+
+	// 等待首个 Start 通过 check-and-set 并进入实例创建入口（starting 已置位）。
+	select {
+	case <-startedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first Start never reached the instance creation entry")
+	}
+
+	// 其余并发调用必须立即返回 ErrStartInProgress，不得阻塞或各自创建实例。
+	for i := 1; i < goroutines; i++ {
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrStartInProgress) {
+				t.Errorf("concurrent Start #%d: expected ErrStartInProgress, got %v", i, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("concurrent Start #%d blocked instead of returning immediately", i)
+		}
+	}
+
+	close(release)
+	// 首个调用最终以注入错误失败；必须走"failed to start"复位路径。
+	err := <-errCh
+	if err == nil || !strings.Contains(err.Error(), "failed to start v2ray in-memory instance") {
+		t.Errorf("first Start: expected wrapped start failure, got %v", err)
+	}
+
+	createMu.Lock()
+	count := createdCount
+	createMu.Unlock()
+	if count != 1 {
+		t.Errorf("expected exactly 1 instance creation attempt during concurrent starts, got %d", count)
+	}
+
+	mgr.mu.Lock()
+	starting := mgr.starting
+	isRunning := mgr.isRunning
+	mgr.mu.Unlock()
+	if starting || isRunning {
+		t.Errorf("after failed start expected starting=false and isRunning=false, got starting=%v isRunning=%v", starting, isRunning)
+	}
+
+	// 失败复位后重试：新的 Start 应能再次通过 check-and-set 进入创建流程。
+	if err := mgr.Start([]byte(`{}`)); err == nil {
+		t.Errorf("expected injected start failure on retry, got nil")
+	}
+	createMu.Lock()
+	count = createdCount
+	createMu.Unlock()
+	if count != 2 {
+		t.Errorf("expected retry to pass the gate and reach creation again, createdCount=%d", count)
+	}
+}
+
+// TestV2rayManager_StopDuringStartCancelsCtx 验证启动窗口到达的 Stop 会取消
+// in-flight 启动 ctx：首个 Start 感知取消后立即失败复位，不会产生运行态实例；
+// Stop 本身保持幂等返回 nil。
+func TestV2rayManager_StopDuringStartCancelsCtx(t *testing.T) {
+	mgr := GetManager(func(msg string) {})
+	defer func() {
+		mgr.onLogVal.Store(func(string) {})
+	}()
+
+	orig := startV2rayInstance
+	startedCh := make(chan struct{})
+	var createOnce sync.Once
+	startV2rayInstance = func(ctx context.Context, cfg []byte, timeout time.Duration) (*v2core.Instance, error) {
+		createOnce.Do(func() { close(startedCh) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	defer func() { startV2rayInstance = orig }()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- mgr.Start([]byte(`{}`)) }()
+
+	select {
+	case <-startedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first Start never reached the instance creation entry")
+	}
+
+	if err := mgr.Stop(); err != nil {
+		t.Errorf("expected Stop during start to return nil, got %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected in-flight Start to fail after concurrent Stop cancelled ctx")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight Start did not return after Stop cancelled its ctx")
+	}
+
+	if mgr.IsRunning() {
+		t.Errorf("expected manager not running after Stop-during-start")
+	}
+	mgr.mu.Lock()
+	starting := mgr.starting
+	mgr.mu.Unlock()
+	if starting {
+		t.Errorf("expected starting=false after aborted start (retry must be possible)")
+	}
 }

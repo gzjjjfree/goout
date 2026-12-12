@@ -16,14 +16,21 @@ libv2ray.so
 venv
 config_save.json
 v5-result-linux
-./geosite.dat
-./result.json
-./core/statusbar/geosite.dat
-./core/statusbar/result.json
-./core/data/geosite.dat
-./core/data/result.json
-./core/geosite.dat
-./core/result.json
+/core/statusbar/geosite.dat
+/core/statusbar/result.json
+/core/data/geosite.dat
+/core/data/result.json
+/core/geosite.dat
+/core/result.json
 v5-result-linux
 goout.json
 work/
+
+# 运行时释放的冗余副本（仅根目录，data/ 下的 embed 源文件必须保留）
+/geosite.dat
+/result.json
+/result/
+
+# 本地缓存与偏好文件
+.cache/
+.config/

@@ -295,11 +295,17 @@ jobs:
           else:
             print("警告：未找到 org.golang.app.GoNativeActivity，跳过 Activity 替换", file=sys.stderr)
 
-          # 2. 注入 VpnService 声明
+          # 2. 注入 VpnService 声明。
+          #    foregroundServiceType=dataSync：Android 14+（targetSdk 34+）要求前台服务
+          #    在清单中声明类型，否则 startForeground 运行时抛 MissingForegroundServiceType
+          #    Exception；平台不存在 "vpn" 类型枚举值（API 34 ServiceInfo 无该常量），
+          #    dataSync 为合法且无需特殊运行时授权的选择，与
+          #    android/app/src/main/AndroidManifest.xml 保持一致。低版本系统忽略该属性。
           for svc_elem in app_elem.findall("service"):
             existing = svc_elem.attrib.get(attr_name, "")
             if existing == service_name or existing.endswith("." + short_name):
-              print("manifest 已有 service，跳过")
+              svc_elem.set(f"{{{ANDROID_NS}}}foregroundServiceType", "dataSync")
+              print("manifest 已有 service，已确保 foregroundServiceType=dataSync")
               break
           else:
             svc_elem = ET.SubElement(
@@ -309,24 +315,31 @@ jobs:
                 f"{{{ANDROID_NS}}}name": service_name,
                 f"{{{ANDROID_NS}}}permission": "android.permission.BIND_VPN_SERVICE",
                 f"{{{ANDROID_NS}}}exported": "true",
+                f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
               },
             )
             intent_filter = ET.SubElement(svc_elem, "intent-filter")
             ET.SubElement(intent_filter, "action", {f"{{{ANDROID_NS}}}name": "android.net.VpnService"})
-            print("manifest 已注入 service")
+            print("manifest 已注入 service（含 foregroundServiceType=dataSync）")
 
-          # 3. 注入 QUERY_ALL_PACKAGES 权限（Android 11+ 包可见性要求，
-          #    否则 getInstalledApplications(0) 只能看到极少数包）
+          # 3. 注入权限（幂等）：
+          #    - QUERY_ALL_PACKAGES：Android 11+ 包可见性，否则 getInstalledApplications(0) 只能看到极少数包
+          #    - FOREGROUND_SERVICE：API 28+ startForeground 必需（息屏防杀的核心）
+          #    - FOREGROUND_SERVICE_DATA_SYNC：Android 14+ dataSync 前台服务类型的配套清单权限
+          #    - POST_NOTIFICATIONS：API 33+ 通知显示；未获授权时通知不显示，但前台身份仍生效
           perm_attr = f"{{{ANDROID_NS}}}name"
-          has_perm = any(
-            p.attrib.get(perm_attr, "") == "android.permission.QUERY_ALL_PACKAGES"
-            for p in root.findall("uses-permission")
-          )
-          if not has_perm:
-            ET.SubElement(root, "uses-permission", {perm_attr: "android.permission.QUERY_ALL_PACKAGES"})
-            print("manifest 已注入 QUERY_ALL_PACKAGES 权限")
-          else:
-            print("manifest 已有 QUERY_ALL_PACKAGES 权限，跳过")
+          existing_perms = {p.attrib.get(perm_attr, "") for p in root.findall("uses-permission")}
+          for perm in (
+            "android.permission.QUERY_ALL_PACKAGES",
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            "android.permission.POST_NOTIFICATIONS",
+          ):
+            if perm not in existing_perms:
+              ET.SubElement(root, "uses-permission", {perm_attr: perm})
+              print(f"manifest 已注入 {perm} 权限")
+            else:
+              print(f"manifest 已有 {perm} 权限，跳过")
 
           # 4. 注入应用分类设置 Activity（按应用包名配置代理的四栏界面）
           app_short = app_activity_name.lstrip(".")

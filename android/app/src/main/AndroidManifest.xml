@@ -9,14 +9,29 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 前台服务：GoOutVpnService 通过 startForeground + 常驻通知保持息屏后不被杀
+         （Android 8+ 后台限制与国产 ROM 省电策略）。FOREGROUND_SERVICE 自 API 28 起必需； -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+（targetSdk 34+）声明 dataSync 前台服务类型时必须持有的配套权限；
+         低版本系统忽略该权限声明，无副作用。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 13+（API 33+）通知显示运行时权限的清单声明。未获用户授权时通知不显示，
+         但前台身份仍然生效（防杀进程的核心诉求不受影响）。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:extractNativeLibs="true"
         android:label="GoOut"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- foregroundServiceType 说明：Android 平台不存在 "vpn" 前台服务类型枚举值
+             （API 34 ServiceInfo 无 FOREGROUND_SERVICE_TYPE_VPN），targetSdk 34+ 未声明
+             类型时 startForeground 会抛 MissingForegroundServiceTypeException。dataSync
+             为各版本均合法、无需特殊运行时授权的选择；老版本系统（< API 29）忽略该属性。 -->
         <service
             android:name=".GoOutVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:exported="true">
+            android:exported="true"
+            android:foregroundServiceType="dataSync">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>

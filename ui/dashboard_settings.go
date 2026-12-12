@@ -985,8 +985,6 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			}
 		}
 
-		_ = data.SaveConfig("config_save.json", cfg)
-
 		outBytes, err := json.MarshalIndent(rawCfg, "", "    ")
 		if err != nil {
 			saveBtn.Enable()
@@ -1005,7 +1003,6 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		if mergedBytes, mergeErr := data.MergeConfigTemplate(data.GetDefaultConfigBytes(), outBytes); mergeErr == nil {
 			outBytes = mergedBytes
 		}
-		_ = os.WriteFile(configPath, outBytes, 0644)
 
 		hashBytes := sha256.Sum256(outBytes)
 		currentHash := hex.EncodeToString(hashBytes[:])
@@ -1014,11 +1011,34 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 		sameHash := currentHash == lastCheckedConfigHash
 		hashMu.Unlock()
 
+		// persistSavedFiles 把校验通过的配置落盘（V2Ray 配置 + data.Config 快照）。
+		// 任一写入失败都必须上报：磁盘满/权限不足时文件实际未更新，静默成功会让
+		// 用户误以为重启后会使用新配置（旧文件仍在，下次启动继续使用旧配置）。
+		persistSavedFiles := func() error {
+			if writeErr := os.WriteFile(configPath, outBytes, 0644); writeErr != nil {
+				return fmt.Errorf("写入配置文件 %s 失败: %w", configPath, writeErr)
+			}
+			if saveErr := data.SaveConfig("config_save.json", cfg); saveErr != nil {
+				return fmt.Errorf("保存 config_save.json 失败: %w", saveErr)
+			}
+			return nil
+		}
+
 		if sameHash {
+			// 配置与上次"校验 + 落盘均成功"的哈希一致：跳过核心检查，仅重新落盘确认。
 			saveBtn.Enable()
 			saveBtn.SetText("保存所有配置")
 			if onBack != nil {
 				onBack() // 返回主面板
+			}
+			if writeErr := persistSavedFiles(); writeErr != nil {
+				log.Printf("[Settings] Unchanged-config save failed: %v", writeErr)
+				showConfigCheckResultDialog(
+					w,
+					fmt.Sprintf("配置保存失败（写入文件失败）：%v\n本次配置未保存或未生效，请检查磁盘空间与文件权限后重试。", writeErr),
+					string(outBytes),
+				)
+				return
 			}
 			showConfigCheckResultDialog(
 				w,
@@ -1074,7 +1094,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					}
 					showConfigCheckResultDialog(
 						win,
-						fmt.Sprintf("配置已保存，但节点信息不完整，跳过核心检查。\n%v\n请在「出站设置」中填写 Address / ID（UUID），或导入订阅配置后再次保存。", validateErr),
+						fmt.Sprintf("配置保存失败（节点信息不完整，未执行核心检查）：%v\n本次配置未保存或未生效。请在「出站设置」中填写 Address / ID（UUID），或导入订阅配置后再次保存。", validateErr),
 						string(cfgBytes),
 					)
 				})
@@ -1087,7 +1107,23 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 					if win != nil {
 						showConfigCheckResultDialog(
 							win,
-							fmt.Sprintf("配置已写入文件，但 V2Ray 核心检查未通过: %v", checkErr),
+							fmt.Sprintf("配置保存失败（V2Ray 核心检查未通过）：%v\n本次配置未写入文件，重启后仍会使用旧配置。", checkErr),
+							string(cfgBytes),
+						)
+					}
+				})
+				return
+			}
+
+			// 校验通过后才落盘；落盘失败不能误报成功（磁盘满/权限不足时文件未更新）。
+			if writeErr := persistSavedFiles(); writeErr != nil {
+				log.Printf("[Settings] CheckConfig passed but save failed: %v", writeErr)
+				restoreUI()
+				fyne.Do(func() {
+					if win != nil {
+						showConfigCheckResultDialog(
+							win,
+							fmt.Sprintf("配置校验通过但保存失败：%v\n本次配置未保存或未生效，请检查磁盘空间与文件权限后重试。", writeErr),
 							string(cfgBytes),
 						)
 					}

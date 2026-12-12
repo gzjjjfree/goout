@@ -4,12 +4,27 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+const (
+	// winProxyRegPath 是 HKCU 下 WinINET 代理设置的注册表路径（PowerShell 写法）。
+	winProxyRegPath = `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	// winProxyRegKey 是同一键在 registry.OpenKey 中使用的路径（不含 HKCU 前缀）。
+	winProxyRegKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+
+	// windowsCmdTimeout 限制单次 powershell 调用的时长，避免命令挂起时
+	// StartVPN/StopVPN 持有 v.mu 无限阻塞导致 UI 按钮永久禁用（与 darwin 侧一致）。
+	windowsCmdTimeout = 15 * time.Second
 )
 
 // windowsMajor 记录运行时检测到的 Windows 主版本号。
@@ -41,20 +56,100 @@ func isWindows10OrLater() bool {
 	return windowsMajor >= 10
 }
 
+// runHiddenCommand 执行隐藏窗口的命令并返回合并输出，带超时保护。
 func runHiddenCommand(name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), windowsCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 	}
 	return cmd.CombinedOutput()
 }
 
+// runHiddenCommandRun 执行隐藏窗口的命令（不捕获输出），带超时保护。
 func runHiddenCommandRun(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), windowsCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 	}
 	return cmd.Run()
+}
+
+// proxyValueState 表示备份到的单个 HKCU 代理项的原始状态。
+type proxyValueState int
+
+const (
+	// proxyUnknown 表示读取失败：恢复时跳过该项并告警，避免误删用户手动配置的代理。
+	proxyUnknown proxyValueState = iota
+	// proxyAbsent 表示原本不存在该值：恢复时删除它，确保停止后不残留 GoOut 写入的地址。
+	proxyAbsent
+	// proxyPresent 表示原本存在（可能为空字符串）：恢复时写回原值。
+	proxyPresent
+)
+
+// windowsProxyBackup 记录 StartVPN 覆盖系统代理前的 HKCU 原始设置，
+// StopVPN 据此恢复用户手动配置的代理（对齐 darwin 侧 backupServiceProxy/restoreServiceProxy）。
+type windowsProxyBackup struct {
+	server        string
+	override      string
+	serverState   proxyValueState
+	overrideState proxyValueState
+}
+
+// winProxyBackup 缓存 StartVPN 前的原始代理设置。仅在 StartVPN/StopVPN 持有 v.mu
+// 期间读写（两者全程持锁），因此无需额外互斥锁；仅 Windows 平台构建使用。
+var winProxyBackup windowsProxyBackup
+
+// readHKStringValue 读取单个字符串型注册表值，并映射为备份状态。
+func readHKStringValue(key registry.Key, name string) (string, proxyValueState) {
+	val, _, err := key.GetStringValue(name)
+	switch {
+	case err == nil:
+		return val, proxyPresent
+	case errors.Is(err, registry.ErrNotExist):
+		return "", proxyAbsent
+	default:
+		// ErrUnexpectedType 等异常：状态未知，恢复时跳过，避免误改用户配置。
+		return "", proxyUnknown
+	}
+}
+
+// backupWindowsProxySettings 读取 HKCU 下 ProxyServer / ProxyOverride 的原始值。
+// 直接走注册表 API（golang.org/x/sys/windows/registry）而不再起一个 powershell：
+// StartVPN 全程持有 v.mu，避免子进程挂起时把锁一起拖住；同时能区分"值不存在"与
+// "读取失败"两种状态，供 StopVPN 决定是删除还是写回原值。
+func backupWindowsProxySettings() windowsProxyBackup {
+	var b windowsProxyBackup
+	key, err := registry.OpenKey(registry.CURRENT_USER, winProxyRegKey, registry.QUERY_VALUE)
+	if err != nil {
+		// 打开失败：两项均为 proxyUnknown（零值），StopVPN 跳过恢复并告警。
+		return b
+	}
+	defer key.Close()
+
+	b.server, b.serverState = readHKStringValue(key, "ProxyServer")
+	b.override, b.overrideState = readHKStringValue(key, "ProxyOverride")
+	return b
+}
+
+// restoreProxyStatements 按备份状态生成单个 HKCU 代理项的恢复语句。
+func (v *VPNServiceManager) restoreProxyStatements(name, value string, state proxyValueState) []string {
+	switch state {
+	case proxyPresent:
+		// 原值来自注册表，属用户可控内容，必须做 PowerShell 单引号转义防注入。
+		return []string{fmt.Sprintf("Set-ItemProperty -Path '%s' -Name %s -Value '%s'",
+			winProxyRegPath, name, escapePowerShellSingleQuote(value))}
+	case proxyAbsent:
+		// 原本不存在该值：删除 GoOut 写入的代理串，确保停止后不残留 socks= 地址。
+		return []string{fmt.Sprintf("Remove-ItemProperty -Path '%s' -Name %s -ErrorAction SilentlyContinue",
+			winProxyRegPath, name)}
+	default:
+		v.emitLog("[Windows-SystemProxy] WARNING: original %s was not backed up; leaving registry value unchanged", name)
+		return nil
+	}
 }
 
 // escapePowerShellSingleQuote 转义 PowerShell 单引号字符串中的单引号。
@@ -100,6 +195,10 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 	v.emitLog("[Windows-SystemProxy] Enabling Windows System Proxy: %s", socksAddr)
 
+	// 覆盖系统代理前备份用户原有设置，StopVPN 据此恢复，避免清除手动配置的代理。
+	// 备份失败不阻断启动流程，仅在恢复阶段跳过对应项并告警。
+	winProxyBackup = backupWindowsProxySettings()
+
 	// Windows 10+ 的 WinINET 支持 "socks=" 前缀；旧版会静默忽略该语法，
 	// 因此仅在新版系统上使用 socks=，旧版回退为裸 host:port 并记录警告。
 	var proxyServerValue string
@@ -127,12 +226,11 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	// 对 proxyServerValue 进行 PowerShell 单引号转义，防止命令注入。
 	// PowerShell 单引号字符串内的单引号通过 doubled ('') 表示。
 	escapedProxy := escapePowerShellSingleQuote(proxyServerValue)
-	psCmd := fmt.Sprintf(
-		"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 1; "+
-			"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyServer -Value '%s'; "+
-			"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyOverride -Value 'localhost;127.*;10.*;172.16.*;192.168.*;<local>'",
-		escapedProxy,
-	)
+	psCmd := strings.Join([]string{
+		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 1", winProxyRegPath),
+		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyServer -Value '%s'", winProxyRegPath, escapedProxy),
+		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyOverride -Value 'localhost;127.*;10.*;172.16.*;192.168.*;<local>'", winProxyRegPath),
+	}, "; ")
 
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
 	if err != nil {
@@ -158,13 +256,23 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	v.emitLog("[Windows-SystemProxy] Disabling Windows System Proxy...")
 
-	// StopVPN 的命令不包含用户可控值，无需转义。
-	// 若未来需要添加动态参数，请使用 escapePowerShellSingleQuote() 进行转义。
-	psCmd := "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 0"
+	// 关闭代理开关，并按 StartVPN 前的备份恢复用户原有 ProxyServer / ProxyOverride，
+	// 避免清除手动配置的代理或残留 GoOut 写入的 socks= 地址。
+	stmts := []string{
+		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 0", winProxyRegPath),
+	}
+	stmts = append(stmts, v.restoreProxyStatements("ProxyServer", winProxyBackup.server, winProxyBackup.serverState)...)
+	stmts = append(stmts, v.restoreProxyStatements("ProxyOverride", winProxyBackup.override, winProxyBackup.overrideState)...)
+
+	psCmd := strings.Join(stmts, "; ")
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
 	if err != nil {
 		v.emitLog("[Windows-SystemProxy] Failed to disable system proxy: %v", err)
 	}
+
+	// 备份已使用完毕即清空（对齐 darwin 侧恢复后置空 proxyBackups）；
+	// 下次 StartVPN 会在写入前重新读取当前 HKCU 值，不依赖残留缓存。
+	winProxyBackup = windowsProxyBackup{}
 
 	v.active = false
 	v.notifyStateChange()

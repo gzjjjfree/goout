@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -32,7 +33,7 @@ var (
 	// 避免长时间运行后文件无限增长。轮转在 logWriter.Write 内检查（持 logFileMu），
 	// 与 CloseLog 互斥，保证不会在写入中途切换文件句柄。
 	maxLogFileSize int64 = 10 * 1024 * 1024 // 10 MB
-	logFileName           = "goout.log"
+	logFileName          = "goout.log"
 
 	// logEnabled 是全局日志开关（atomic.Bool，无锁读取，热路径零开销）。
 	// false = 静默运行：从数据源头切断日志产生——文件写入、内存缓存、
@@ -170,10 +171,17 @@ func CloseLog() {
 
 // V2rayManager 管理 V2Ray 核心在内存中的生命周期（适配 Android 10+ W^X 安全策略）
 type V2rayManager struct {
-	mu         sync.Mutex
-	checkMu    sync.Mutex
-	instance   *v2core.Instance
-	isRunning  bool
+	mu        sync.Mutex
+	checkMu   sync.Mutex
+	instance  *v2core.Instance
+	isRunning bool
+
+	// starting 标记 Start 启动流程进行中（check-and-set 防重入，参照
+	// service/vpn_android.go 的 v.starting 模式）。置位期间任何并发 Start 立即
+	// 返回 ErrStartInProgress；Stop 在该窗口到达时取消本次启动 ctx。
+	// 由 m.mu 保护，成功提交与失败/panic 复位路径都会清除（见 Start）。
+	starting bool
+
 	logHandler *uiLogHandler
 
 	// handlerRegistered 保证 v2log.RegisterHandler 全局仅注册一次，
@@ -355,7 +363,24 @@ func formatConfigForLog(cfgBytes []byte) string {
 	return string(cfgBytes)
 }
 
-// Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）
+// ErrStartInProgress 表示 V2Ray 核心启动流程正在进行中（并发 check-and-set 的
+// 失败方）。第二个并发 Start 调用立即返回该错误而不等待首个启动完成；调用方可
+// 自行决定稍后重试或放弃。与 service.ErrVPNStarting 的语义一致。
+var ErrStartInProgress = errors.New("v2ray core start already in progress")
+
+// Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）。
+//
+// 并发语义（管理器层防御，参照 service/vpn_android.go 的 v.starting 模式）：
+//   - check-and-set 在同一把锁下原子完成：isRunning/starting 检查与 starting
+//     置位于同一个 m.mu 临界区内执行，消除"检查后释放锁再走长流程"的 TOCTOU 窗口。
+//   - 启动进行中（starting=true）到达的第二个并发 Start 立即返回 ErrStartInProgress，
+//     不等待首个启动完成，确保同一时刻至多一个调用创建实例——杜绝后建实例覆盖
+//     先建实例引用、被覆盖者无人 Close 导致的端口占用与 goroutine/内存泄漏。
+//     UI 层禁用按钮无法约束编程调用或未来的自动重启逻辑，故防御下沉到本层。
+//   - 启动期间收到 Stop：Stop 取消本次启动 ctx；startInstanceWithTimeout 失败走
+//     复位路径；若实例恰在 ctx 取消后才创建成功，提交前检查 ctx.Err() 并立即
+//     Close 该实例，避免"已停止却仍在运行"的状态分裂。
+//   - 任何退出路径（正常/失败/panic）都通过 defer 复位 starting，允许重试。
 func (m *V2rayManager) Start(configJSON []byte) (err error) {
 	// 复制一份配置快照，防止调用方在启动过程中修改/复用底层字节数组。
 	configJSON = append([]byte(nil), configJSON...)
@@ -376,23 +401,38 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 		}
 	}
 
+	// check-and-set：isRunning/starting 检查、starting 置位与启动 ctx 创建在
+	// 同一把锁下原子完成。第二个并发调用在此立即返回（ErrStartInProgress），
+	// 而非等待首个启动完成，从根上保证至多一个 Start 能进入实例创建流程。
 	m.mu.Lock()
 	if m.isRunning && m.instance != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("v2ray core instance is already running")
 	}
+	if m.starting {
+		m.mu.Unlock()
+		m.emitLog("V2Ray start in progress; concurrent Start call rejected.")
+		return ErrStartInProgress
+	}
+	m.starting = true
+	ctx, cancel := context.WithCancel(context.Background())
+	m.ctx = ctx
+	m.cancel = cancel
 	m.mu.Unlock()
+
+	// 兜底复位：无论启动流程以正常、失败还是 panic 退出，都必须清除 starting，
+	// 防止一次异常让后续所有 Start 被永久拒绝。成功路径的 isRunning 置位先于本
+	// defer 执行（提交块在前），二者短暂共存无副作用。
+	defer func() {
+		m.mu.Lock()
+		m.starting = false
+		m.mu.Unlock()
+	}()
 
 	m.emitLog("V2Ray core data.EnsureGeositeDat()...")
 	data.EnsureGeositeDat()
 	m.emitLog("V2Ray core data.EnsureResultJSON()...")
 	data.EnsureResultJSON()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	m.ctx = ctx
-	m.cancel = cancel
-	m.mu.Unlock()
 
 	effectiveConfig := ensureV2rayLogEnabled(configJSON)
 
@@ -415,7 +455,7 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 			}
 		}()
 
-		instance, startErr = startInstanceWithTimeout(ctx, effectiveConfig, 20*time.Second)
+		instance, startErr = startV2rayInstance(ctx, effectiveConfig, 20*time.Second)
 	}()
 
 	if startErr != nil {
@@ -429,7 +469,25 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 		return fmt.Errorf("failed to start v2ray in-memory instance: %w", startErr)
 	}
 
+	// 提交成功：同一把锁下先检查启动是否已被并发的 Stop 中断（ctx 已取消）。
+	// 若实例恰是在 ctx 取消后才创建成功的，不能暴露为运行态——否则会出现
+	// "Stop 已返回、核心却在运行"的状态分裂与无人管理泄漏。
 	m.mu.Lock()
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		if instance != nil {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[V2rayManager] abort-path instance Close panic: %v\n%s", r, debug.Stack())
+					}
+				}()
+				_ = instance.Close()
+			}()
+		}
+		m.emitLog("V2Ray core start aborted by concurrent Stop; instance closed to prevent leak.")
+		return fmt.Errorf("v2ray core start aborted: %w", ctx.Err())
+	}
 	m.instance = instance
 	m.isRunning = true
 	m.mu.Unlock()
@@ -452,6 +510,13 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 func (m *V2rayManager) Stop() error {
 	m.mu.Lock()
 	if !m.isRunning {
+		// 启动过程中收到 Stop：取消 in-flight 启动 ctx，让正在进行的 Start 尽快
+		// 失败并走复位路径（或在提交前检测到 ctx 取消而关闭刚创建的实例），
+		// 避免"调用方以为已停止、核心却在运行"的状态分裂。未处于启动/运行状态
+		// 时保持 no-op 幂等语义。
+		if m.starting && m.cancel != nil {
+			m.cancel()
+		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -594,6 +659,11 @@ func ensureV2rayLogEnabled(configJSON []byte) []byte {
 	}
 	return configJSON
 }
+
+// startV2rayInstance 是 Start 使用的实例创建入口，默认指向 startInstanceWithTimeout。
+// 保留一层间接调用便于单元测试注入受控的启动行为（验证并发 check-and-set 语义时
+// 不需要依赖真实 v5-result 核心的时序），生产路径行为不变。
+var startV2rayInstance = startInstanceWithTimeout
 
 // startInstanceWithTimeout 在指定超时内启动 V2Ray 实例。
 // ctx 用于取消：当 ctx 被取消或超时时，若底层 StartInstance 最终成功返回了实例，
