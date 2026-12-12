@@ -13,7 +13,8 @@ GoOut 是一个基于 [v5-result](https://github.com/gzjjjfree/v5-result)（v2ra
 - **主题切换**：明亮 / 深暗主题即时切换并持久化（自定义主题内部维护变体状态）
 - **系统托盘 / 状态栏集成**：Android 状态栏适配（`core/statusbar/`）
 - **Android VPN 分流**：TUN + tun2socks（gVisor netstack），支持按应用白名单分流
-- **跨平台代理方式**：Windows / macOS 通过系统代理接管流量；Android 通过 VPN（TUN）
+- **跨平台代理方式**：Windows / macOS 通过系统代理接管流量（Win10+ 使用 `socks=host:port` 前缀，旧版回退裸地址）；Android 通过 VPN（TUN）
+- **启动前配置校验**：检测内置模板中 VLESS/VMess/Trojan 出站是否已填写凭据，未配置时拦截启动并在日志区给出引导提示
 
 ## 技术栈
 
@@ -26,7 +27,7 @@ GoOut 是一个基于 [v5-result](https://github.com/gzjjjfree/v5-result)（v2ra
 
 ```
 main.go            # 入口：初始化 v2ray home、日志捕获、主题、启动 Fyne 窗口
-core/              # v2ray 生命周期管理、日志捕获（stdio）、状态栏适配
+core/              # v2ray 生命周期管理、日志捕获（stdio）、代理凭据校验（validate.go）、状态栏适配
 data/              # 配置加载/保存、内嵌资产（goout.json、geosite.dat、result.json、cu/result.json）
 service/           # VPN 服务（Android / Windows / macOS / Stub）、应用列表类型
 ui/                # Fyne 仪表盘、设置界面、使用说明面板、主题
@@ -69,12 +70,14 @@ Android 平台需要 `GoOutVpnService` 声明在 APK 的 `AndroidManifest.xml` �
 
 ## 配置
 
-- 默认配置内嵌于 [`data/goout.json`](data/goout.json)，**该模板不含任何真实凭据**：VLESS 出站的 `address` 与 UUID（`users[0].id`）均为空占位。首次使用时请在「设置 → 配置」中手动填写你自己节点的 Address / Port / ID（UUID），或将你的订阅/配置文件写入 `goout.json`；未配置时启动 V2Ray 核心会被拦截并给出引导提示，不会连接无效节点。运行时可通过 UI 修改并保存；用户偏好持久化到 `config_save.json`。
+- 默认配置内嵌于 [`data/goout.json`](data/goout.json)，**该模板不含任何真实凭据**：VLESS 出站的 `address` 与 UUID（`users[0].id`）均为空占位。首次使用时请在「设置 → 配置」中手动填写你自己节点的 Address / Port / ID（UUID），或将你的订阅/配置文件写入 `goout.json`；未配置时启动 V2Ray 核心会被 [`core/validate.go`](core/validate.go) 的凭据校验拦截（哨兵错误 `ErrProxyNotConfigured`）并给出引导提示，不会连接无效节点。运行时可通过 UI 修改并保存；用户偏好持久化到 `config_save.json`。
 - 日志输出由「静默运行」开关控制（持久化于 `config_save.json`），而非配置中的 `log.loglevel`。
 - 线路选择（`line_selection`）写入 `goout.json`，决定使用 `result.json`（移动线路）还是 `cu/result.json`（联通线路）。这两个文件只是公开的 CDN/优选 IP 池（仅含 `address` 字段），**不包含 UUID、密码等任何凭据**；核心解析时会把 tag 以 `cdn-` 开头的出站模板地址替换为该 IP 池中的地址。
 - ⚠️ 请勿将真实服务器凭据（UUID、password 等）写入 `data/goout.json` 或提交到仓库——该文件会被 `//go:embed` 打进二进制并随 Release 分发，任何拿到源码或 APK 的人都可提取其中的凭据。用户凭据应只保存在本机运行目录的 `goout.json`（已被 `.gitignore` 忽略）中。
 
 ## CI
+
+`.github/workflows/ci.yml` 在 push 到 `main`、pull request 及手动触发时运行，于 ubuntu / macOS / Windows 矩阵上执行 `go build ./service/...`、`go vet ./service/... ./data/...` 与 `go test ./service/... ./data/...`；仅做静态检查与单元测试，不构建 Fyne CLI 与完整产物。
 
 `.github/workflows/release.yml` 在 `v*` tag 上构建所有平台（Go 1.26.4，Temurin 17），也支持手动触发并选择目标平台。Android job 执行 apktool 解码 → manifest 注入 + `classes.dex` 合并 → 重编码 → zipalign → apksigner 签名。
 
