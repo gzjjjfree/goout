@@ -41,6 +41,12 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
+      # 与 ci.yml 同源：ubuntu 上 vet/test 会编译 glfw/gl 的 cgo 包，需系统开发头文件。
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgl1-mesa-dev libegl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
       # 测试门禁：vet + 全量单元测试；失败时所有构建 job 跳过，杜绝未验证代码打出产物。
       - name: Vet all packages
         run: go vet ./...

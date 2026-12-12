@@ -26,6 +26,14 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
+      # Linux 上 fyne → glfw/gl 走 cgo：默认编译 Wayland 后端（需 wayland-client-core.h、
+      # xkbcommon 头），gl 包经 pkg-config 找 gl.pc；runner 镜像缺这些开发包导致 build 失败。
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgl1-mesa-dev libegl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
       # gofmt 格式门禁：与 AGENTS.md「代码规范 gofmt」一致，CI 上即时拦截未格式化改动。
       - name: Check gofmt format
         shell: bash
