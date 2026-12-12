@@ -22,8 +22,9 @@ const (
 	// winProxyRegKey 是同一键在 registry.OpenKey 中使用的路径（不含 HKCU 前缀）。
 	winProxyRegKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 
-	// windowsCmdTimeout 限制单次 powershell 调用的时长，避免命令挂起时
-	// StartVPN/StopVPN 持有 v.mu 无限阻塞导致 UI 按钮永久禁用（与 darwin 侧一致）。
+	// windowsCmdTimeout 限制单次 powershell 调用的时长：命令虽已移出 v.mu 临界区
+	// （proxyMu 串行化），仍可能长时间占用 proxyMu 并拖住调用方 goroutine，
+	// 超时兜底避免 UI 按钮长时间处于禁用态（与 darwin 侧一致）。
 	windowsCmdTimeout = 15 * time.Second
 )
 
@@ -90,6 +91,14 @@ const (
 	proxyPresent
 )
 
+// platformState 是 VPNServiceManager 内嵌的平台专属状态（windows 构建）：
+// proxyBackup 保存 StartVPN 覆盖系统代理前的 HKCU 原始设置，StopVPN 据此恢复
+// 用户手动配置的代理。读写仅在 StartVPN/StopVPN 持有 proxyMu 期间进行
+// （两者全程持 proxyMu），无需额外锁；实例作用域避免跨会话共享全局可变状态。
+type platformState struct {
+	proxyBackup windowsProxyBackup
+}
+
 // windowsProxyBackup 记录 StartVPN 覆盖系统代理前的 HKCU 原始设置，
 // StopVPN 据此恢复用户手动配置的代理（对齐 darwin 侧 backupServiceProxy/restoreServiceProxy）。
 type windowsProxyBackup struct {
@@ -98,10 +107,6 @@ type windowsProxyBackup struct {
 	serverState   proxyValueState
 	overrideState proxyValueState
 }
-
-// winProxyBackup 缓存 StartVPN 前的原始代理设置。仅在 StartVPN/StopVPN 持有 v.mu
-// 期间读写（两者全程持锁），因此无需额外互斥锁；仅 Windows 平台构建使用。
-var winProxyBackup windowsProxyBackup
 
 // readHKStringValue 读取单个字符串型注册表值，并映射为备份状态。
 func readHKStringValue(key registry.Key, name string) (string, proxyValueState) {
@@ -186,18 +191,24 @@ func OpenAppClassification() error {
 
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// 整段 "备份 → 写代理" 命令序列由 proxyMu 串行化，且不持有 v.mu：
+	// powershell（单步可达 15s）不再拖住 v.mu，IsRunning()/updateStatus 仅短暂争锁。
+	v.proxyMu.Lock()
+	defer v.proxyMu.Unlock()
 
+	v.mu.Lock()
 	if v.active {
+		v.mu.Unlock()
 		return nil
 	}
+	v.mu.Unlock()
 
 	v.emitLog("[Windows-SystemProxy] Enabling Windows System Proxy: %s", socksAddr)
 
 	// 覆盖系统代理前备份用户原有设置，StopVPN 据此恢复，避免清除手动配置的代理。
 	// 备份失败不阻断启动流程，仅在恢复阶段跳过对应项并告警。
-	winProxyBackup = backupWindowsProxySettings()
+	// v.proxyBackup 的读写由 proxyMu 串行保护（不再依赖持有 v.mu）。
+	v.proxyBackup = backupWindowsProxySettings()
 
 	// Windows 10+ 的 WinINET 支持 "socks=" 前缀；旧版会静默忽略该语法，
 	// 因此仅在新版系统上使用 socks=，旧版回退为裸 host:port 并记录警告。
@@ -211,6 +222,11 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 			"Falling back to a plain host:port system proxy; SOCKS routing may not take effect."
 		v.emitLog("%s", warning)
 		proxyServerValue = socksAddr
+		// WinINET 在 Windows < 10 只认裸 host:port（按 HTTP 代理处理）；入站为 socks 时
+		// 浏览器发出的 HTTP 请求会被 SOCKS 服务器判为畸形而失败，流量实际不走代理。
+		if proto := firstConfiguredInboundProtocol(); proto != "" && proto != "http" {
+			v.emitLog("[Windows-SystemProxy] WARNING: inbound protocol %q cannot be routed via WinINET system proxy on Windows < 10; traffic will bypass the proxy. Use an http inbound or upgrade to Windows 10+.", proto)
+		}
 	}
 
 	isHttp, host, port := CheckHttpInbound(socksAddr)
@@ -232,38 +248,48 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyOverride -Value 'localhost;127.*;10.*;172.16.*;192.168.*;<local>'", winProxyRegPath),
 	}, "; ")
 
+	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
 	if err != nil {
 		v.emitLog("[Windows-SystemProxy] Failed to set system proxy: %v", err)
 		return fmt.Errorf("failed to set windows system proxy: %w", err)
 	}
 
+	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
+	v.mu.Lock()
 	v.socksHost = socksAddr
 	v.active = true
 	v.notifyStateChange()
+	v.mu.Unlock()
 	v.emitLog("[Windows-SystemProxy] Windows System Proxy enabled successfully.")
 	return nil
 }
 
 // StopVPN disables Windows System Proxy and restores direct connection.
 func (v *VPNServiceManager) StopVPN() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// 整段 "关代理 → 恢复备份" 命令序列由 proxyMu 串行化，且不持有 v.mu。
+	v.proxyMu.Lock()
+	defer v.proxyMu.Unlock()
 
+	v.mu.Lock()
 	if !v.active {
+		v.mu.Unlock()
 		return nil
 	}
+	v.mu.Unlock()
 
 	v.emitLog("[Windows-SystemProxy] Disabling Windows System Proxy...")
 
 	// 关闭代理开关，并按 StartVPN 前的备份恢复用户原有 ProxyServer / ProxyOverride，
 	// 避免清除手动配置的代理或残留 GoOut 写入的 socks= 地址。
+	// v.proxyBackup 的读写由 proxyMu 串行保护（不再依赖持有 v.mu）。
 	stmts := []string{
 		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 0", winProxyRegPath),
 	}
-	stmts = append(stmts, v.restoreProxyStatements("ProxyServer", winProxyBackup.server, winProxyBackup.serverState)...)
-	stmts = append(stmts, v.restoreProxyStatements("ProxyOverride", winProxyBackup.override, winProxyBackup.overrideState)...)
+	stmts = append(stmts, v.restoreProxyStatements("ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState)...)
+	stmts = append(stmts, v.restoreProxyStatements("ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState)...)
 
+	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
 	psCmd := strings.Join(stmts, "; ")
 	err := runHiddenCommandRun("powershell", "-Command", psCmd)
 	if err != nil {
@@ -272,10 +298,13 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	// 备份已使用完毕即清空（对齐 darwin 侧恢复后置空 proxyBackups）；
 	// 下次 StartVPN 会在写入前重新读取当前 HKCU 值，不依赖残留缓存。
-	winProxyBackup = windowsProxyBackup{}
+	v.proxyBackup = windowsProxyBackup{}
 
+	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
+	v.mu.Lock()
 	v.active = false
 	v.notifyStateChange()
+	v.mu.Unlock()
 	v.emitLog("[Windows-SystemProxy] Windows System Proxy disabled successfully.")
 	return nil
 }

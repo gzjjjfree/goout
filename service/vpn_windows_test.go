@@ -32,7 +32,7 @@ func TestIsWindows10OrLater(t *testing.T) {
 //   - proxyAbsent：删除该值，避免残留 GoOut 写入的 socks= 地址；
 //   - proxyUnknown：不生成任何语句，保留注册表现状（备份读取失败时不误删用户配置）。
 func TestRestoreProxyStatements(t *testing.T) {
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 
 	present := v.restoreProxyStatements("ProxyServer", "proxy.example.com:8080", proxyPresent)
 	if len(present) != 1 ||
@@ -83,8 +83,8 @@ func TestBackupWindowsProxySettingsState(t *testing.T) {
 	}
 }
 
-// TestWindowsCmdTimeout 断言 powershell 调用带超时上限，避免命令挂起时
-// StartVPN/StopVPN 持有 v.mu 无限阻塞导致 UI 按钮永久禁用。
+// TestWindowsCmdTimeout 断言 powershell 调用带超时上限：命令已移出 v.mu 临界区，
+// 但仍可能长时间占用 proxyMu，超时兜底避免 UI 按钮长时间处于禁用态。
 func TestWindowsCmdTimeout(t *testing.T) {
 	if windowsCmdTimeout <= 0 || windowsCmdTimeout > 30*time.Second {
 		t.Fatalf("windowsCmdTimeout = %v, want a positive bounded timeout (<= 30s)", windowsCmdTimeout)

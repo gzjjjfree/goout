@@ -2,10 +2,11 @@
 package service
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -139,7 +140,7 @@ func TestCheckHttpInbound_MalformedSocksAddr(t *testing.T) {
 }
 
 func TestVPNServiceManager_InitialState(t *testing.T) {
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	if v.IsRunning() {
 		t.Errorf("expected IsRunning=false initially")
 	}
@@ -152,75 +153,44 @@ func TestVPNServiceManager_InitialState(t *testing.T) {
 }
 
 func TestVPNServiceManager_SetTunIP(t *testing.T) {
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	v.SetTunIP("10.0.0.3")
 	if v.tunIP != "10.0.0.3" {
 		t.Errorf("expected tunIP 10.0.0.3, got %s", v.tunIP)
 	}
 }
 
-func TestVPNServiceManager_EmitLog_OnLogCallback(t *testing.T) {
+func TestVPNServiceManager_EmitLog_WritesThroughStdLog(t *testing.T) {
 	// 确保日志开关开启，否则 emitLog 会在源头短路。
 	SetServiceLogEnabled(true)
 	defer SetServiceLogEnabled(false)
 
-	var mu sync.Mutex
-	var logs []string
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", func(msg string) {
-		mu.Lock()
-		logs = append(logs, msg)
-		mu.Unlock()
-	})
+	// 捕获标准 log 输出：生产环境经 SetupLogCapture 重定向到 logWriter，统一完成
+	// goout.log 落盘、内存环形缓冲与 UI 推送；此处直接断言其经过标准 log 通道。
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
 
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	v.emitLog("test message %d", 42)
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(logs) != 1 {
-		t.Fatalf("expected 1 log message, got %d", len(logs))
-	}
-	if !strings.Contains(logs[0], "test message 42") {
-		t.Errorf("expected log to contain 'test message 42', got %s", logs[0])
+	if !strings.Contains(buf.String(), "test message 42") {
+		t.Errorf("expected emitLog to write through standard log output, got %q", buf.String())
 	}
 }
 
-func TestVPNServiceManager_EmitLog_GlobalHookOverridesOnLog(t *testing.T) {
-	// 确保日志开关开启，否则 emitLog 会在源头短路。
-	SetServiceLogEnabled(true)
-	defer SetServiceLogEnabled(false)
+func TestVPNServiceManager_EmitLog_DisabledShortCircuits(t *testing.T) {
+	// 日志开关关闭：emitLog 源头短路，不产生任何输出。
+	SetServiceLogEnabled(false)
 
-	var mu sync.Mutex
-	var globalLogs []string
-	var onLogLogs []string
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
 
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", func(msg string) {
-		mu.Lock()
-		onLogLogs = append(onLogLogs, msg)
-		mu.Unlock()
-	})
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
+	v.emitLog("should not appear %d", 1)
 
-	SetGlobalServiceLogHook(func(msg string) {
-		mu.Lock()
-		globalLogs = append(globalLogs, msg)
-		mu.Unlock()
-	})
-	defer SetGlobalServiceLogHook(nil)
-
-	v.emitLog("global hook test")
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(globalLogs) != 1 {
-		t.Errorf("expected global hook to be called once, got %d", len(globalLogs))
+	if buf.Len() != 0 {
+		t.Errorf("expected no output when log disabled, got %q", buf.String())
 	}
-	if len(onLogLogs) != 0 {
-		t.Errorf("expected onLog to NOT be called when global hook is set, got %d calls", len(onLogLogs))
-	}
-}
-
-func TestSetGlobalServiceLogHook_Nil(t *testing.T) {
-	// 设置 nil 钩子不应 panic
-	SetGlobalServiceLogHook(nil)
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
-	v.emitLog("should not panic")
 }

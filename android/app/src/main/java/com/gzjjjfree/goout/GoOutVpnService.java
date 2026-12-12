@@ -184,18 +184,38 @@ public class GoOutVpnService extends VpnService {
         }
     }
 
+    /**
+     * 将字符串转义为合法 JSON 字符串内容（不含外层引号）。
+     * JSON 规范禁止裸控制字符（U+0000..U+001F）出现在字符串中，必须转义：
+     * - "\ → \"，\ → \\；
+     * - \n/\r/\t/\b/\f 用标准短别名；
+     * - 其余控制字符（如 U+0000、U+001B 等）输出 \uXXXX。
+     * 非 ASCII 可打印字符保持原样（JSON 允许原始 UTF-8，无需 \u 转义）。
+     */
     private static String escapeJson(String s) {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default: sb.append(c);
+            if (c < 0x20) {
+                switch (c) {
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    case '\b': sb.append("\\b"); break;
+                    case '\f': sb.append("\\f"); break;
+                    default:
+                        sb.append("\\u");
+                        for (int shift = 12; shift >= 0; shift -= 4) {
+                            sb.append(Character.forDigit((c >> shift) & 0xF, 16));
+                        }
+                }
+            } else if (c == '"') {
+                sb.append("\\\"");
+            } else if (c == '\\') {
+                sb.append("\\\\");
+            } else {
+                sb.append(c);
             }
         }
         return sb.toString();

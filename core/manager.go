@@ -23,15 +23,19 @@ import (
 	_ "github.com/gzjjjfree/v5-result/main/distro/all"
 )
 
+// earlyLogLimit 启动前日志缓冲的容量上限（与历史"保留最新 500 条"截断语义一致）。
+const earlyLogLimit = 500
+
 var (
-	earlyLogs     []string
+	earlyLogs     logRing
 	earlyMu       sync.Mutex
 	globalLogFile *os.File
 	logFileMu     sync.Mutex
 
 	// 日志文件轮转参数：goout.log 超过 maxLogFileSize 时轮转为 goout.log.1，
-	// 避免长时间运行后文件无限增长。轮转在 logWriter.Write 内检查（持 logFileMu），
-	// 与 CloseLog 互斥，保证不会在写入中途切换文件句柄。
+	// 避免长时间运行后文件无限增长。轮转由 logWriter.Write 的累计字节计数触发
+	//（非每行 Stat），rotateLogFile 内持 logFileMu，与 CloseLog 互斥，
+	// 保证不会在写入中途切换文件句柄。
 	maxLogFileSize int64 = 10 * 1024 * 1024 // 10 MB
 	logFileName          = "goout.log"
 
@@ -66,6 +70,12 @@ func IsLogEnabled() bool {
 type logWriter struct {
 	file *os.File
 	mu   sync.Mutex
+
+	// size 累计写入当前文件的字节数，由 mu 保护。轮转检查依赖该计数器而非
+	// 每次写入前 Stat，消除高频日志下每行一次的 fstat 系统调用；
+	// SetupLogCapture 用一次性 Stat 初始化（计入历史文件内容），
+	// rotateLogFile 成功后归零（新文件从零开始）。
+	size int64
 }
 
 func (w *logWriter) Write(p []byte) (n int, err error) {
@@ -79,12 +89,14 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 	defer w.mu.Unlock()
 
 	if w.file != nil {
-		// 轮转检查：文件超过上限时先轮转（goout.log → goout.log.1），
-		// 再写入新文件。轮转与 CloseLog 共用 logFileMu，互斥安全。
-		if info, statErr := w.file.Stat(); statErr == nil && info.Size() >= maxLogFileSize {
+		_, _ = w.file.Write(p)
+		w.size += int64(len(p))
+		// 轮转检查：累计字节超限才触发一次（goout.log → goout.log.1），
+		// 仅靠内存计数、无每行 Stat；rotateLogFile 内与 CloseLog 共用
+		// logFileMu，互斥安全。
+		if w.size >= maxLogFileSize {
 			rotateLogFile(w)
 		}
-		_, _ = w.file.Write(p)
 	}
 
 	line := string(p)
@@ -103,13 +115,9 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 			globalManager.addLog("%s", trimmed)
 			return len(p), nil
 		}
-		if len(earlyLogs) >= 500 {
-			// 复制底层数组后再截断，避免与 GetManager 中的并发读取共享同一底层数组
-			buf := make([]string, 499)
-			copy(buf, earlyLogs[len(earlyLogs)-499:])
-			earlyLogs = buf
-		}
-		earlyLogs = append(earlyLogs, trimmed)
+		// 环形缓冲原位覆写：零拷贝、无底层数组扩容，最旧条目被顶替即释放；
+		// 与 GetManager 消费路径共用 earlyMu，互斥安全。
+		earlyLogs.push(trimmed, earlyLogLimit)
 		earlyMu.Unlock()
 	}
 
@@ -123,7 +131,9 @@ func SetupLogCapture() {
 		logFileMu.Lock()
 		globalLogFile = logFile
 		logFileMu.Unlock()
-		writer = &logWriter{file: logFile}
+		// 一次性 Stat 获取已有大小：追加历史文件必须计入其内容，避免轮转滞后；
+		// 此后轮转仅靠 Write 内的计数器，不再每行 syscall。
+		writer = &logWriter{file: logFile, size: initialLogSize(logFile)}
 	} else {
 		writer = &logWriter{file: nil}
 	}
@@ -155,6 +165,17 @@ func rotateLogFile(w *logWriter) {
 	}
 	globalLogFile = newFile
 	w.file = newFile
+	// 轮转后新文件从零开始，计数器同步归零。
+	w.size = 0
+}
+
+// initialLogSize 在 SetupLogCapture 时一次性获取日志文件已有大小（历史文件存在时
+// 追加写入必须计入），失败则按 0 保守处理（仅影响首轮轮转时机，无功能损害）。
+func initialLogSize(f *os.File) int64 {
+	if info, err := f.Stat(); err == nil {
+		return info.Size()
+	}
+	return 0
 }
 
 func CloseLog() {
@@ -167,6 +188,88 @@ func CloseLog() {
 		globalLogFile.Close()
 		globalLogFile = nil
 	}
+}
+
+// logRing 固定容量日志环形缓冲：buf 恰好持有 size 个槽位，head 指向下一个写入槽，
+// count 为有效条目数（≤ size）。push 在 head 处原位覆写——零拷贝、无底层数组扩容，
+// 满时最旧条目被顶替即释放，内存恒定为 size 个字符串头；读取按时间顺序遍历。
+// 所有方法非并发安全，由调用方持对应锁（logMu / earlyMu）。
+type logRing struct {
+	buf   []string
+	head  int // 下一个写入槽下标（mod len(buf)）
+	count int // 有效条目数（≤ len(buf)）
+}
+
+// push 追加 msg；容量达到 size 时覆写最旧条目。零拷贝、无重新分配。
+func (r *logRing) push(msg string, size int) {
+	r.ensureSize(size)
+	if len(r.buf) == 0 {
+		return
+	}
+	r.buf[r.head] = msg
+	r.head = (r.head + 1) % len(r.buf)
+	if r.count < len(r.buf) {
+		r.count++
+	}
+}
+
+// ensureSize 确保环形容量为 size；通常仅首次分配一次，容量变化时才重新分配并按序迁移。
+func (r *logRing) ensureSize(size int) {
+	if size <= 0 || (r.buf != nil && len(r.buf) == size) {
+		return
+	}
+	nb := make([]string, size)
+	k := r.count
+	if k > size {
+		k = size // 容量缩小：仅保留最新 size 条
+	}
+	if r.count > 0 && len(r.buf) > 0 {
+		start := (r.startIdx() + r.count - k) % len(r.buf)
+		for i := 0; i < k; i++ {
+			nb[i] = r.buf[(start+i)%len(r.buf)]
+		}
+	}
+	r.buf = nb
+	r.head = k % size
+	r.count = k
+}
+
+// startIdx 返回最旧条目所在槽位下标。
+func (r *logRing) startIdx() int {
+	if len(r.buf) == 0 || r.count == 0 {
+		return 0
+	}
+	return (r.head - r.count + len(r.buf)) % len(r.buf)
+}
+
+// forEach 按时间顺序（最旧 → 最新）遍历有效条目，不产生拷贝分配。
+func (r *logRing) forEach(fn func(string)) {
+	n := len(r.buf)
+	if n == 0 {
+		return
+	}
+	start := r.startIdx()
+	for i := 0; i < r.count; i++ {
+		fn(r.buf[(start+i)%n])
+	}
+}
+
+// snapshot 返回按时间顺序排列的有效条目副本。
+func (r *logRing) snapshot() []string {
+	out := make([]string, r.count)
+	n := len(r.buf)
+	start := r.startIdx()
+	for i := 0; i < r.count; i++ {
+		out[i] = r.buf[(start+i)%n]
+	}
+	return out
+}
+
+// reset 清空全部条目并释放底层数组（旧字符串随槽位一并解除引用）。
+func (r *logRing) reset() {
+	r.buf = nil
+	r.head = 0
+	r.count = 0
 }
 
 // V2rayManager 管理 V2Ray 核心在内存中的生命周期（适配 Android 10+ W^X 安全策略）
@@ -194,8 +297,9 @@ type V2rayManager struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	maxLogs int
-	logs    []string
-	logMu   sync.Mutex
+	// logs 为固定容量环形缓冲：覆写式写入零拷贝，内存恒定 maxLogs 条。
+	logs  logRing
+	logMu sync.Mutex
 
 	// onLogVal 使用 atomic.Value 存储日志回调，避免 GetManager 更新回调
 	// 与 emitLog 调用之间的竞态（旧回调可能在替换后仍被调用）。
@@ -241,10 +345,8 @@ func GetManager(onLog func(string)) *V2rayManager {
 			globalManager.onLogVal.Store(onLog)
 		}
 		globalManager.initLogHandler()
-		service.SetGlobalServiceLogHook(func(msg string) {
-			globalManager.addLog("%s", msg)
-		})
 		// 初始化时同步日志开关到 service / jni 包内部副本。
+		// （service 日志不再需要单独 hook：统一走标准 log → logWriter 管线。）
 		service.SetServiceLogEnabled(logEnabled.Load())
 		jni.SetLogEnabled(logEnabled.Load())
 		// 标记 manager 已就绪：logWriter.Write 优先检查此标志，
@@ -258,11 +360,12 @@ func GetManager(onLog func(string)) *V2rayManager {
 	}
 
 	earlyMu.Lock()
-	if len(earlyLogs) > 0 {
-		for _, l := range earlyLogs {
+	if earlyLogs.count > 0 {
+		// 按时间顺序（最旧 → 最新）逐条转入 manager 日志，随后释放底层缓冲。
+		earlyLogs.forEach(func(l string) {
 			globalManager.addLog("%s", l)
-		}
-		earlyLogs = nil
+		})
+		earlyLogs.reset()
 	}
 	earlyMu.Unlock()
 
@@ -283,16 +386,17 @@ func (m *V2rayManager) getOnLog() func(string) {
 }
 
 func (m *V2rayManager) emitLog(msg string) {
-	// 静默运行：短路 UI 回调推送，避免向 logChan 投递消息与触发刷新。
+	// 静默运行：源头短路——不输出日志、不触发后续管线。
 	if !logEnabled.Load() {
 		return
 	}
-	if fn := m.getOnLog(); fn != nil {
-		fn(msg)
-	}
+	// 统一日志管线：log.Printf 经 SetupLogCapture 重定向到 logWriter，一次完成
+	// goout.log 落盘、内存环形缓冲与 UI 回调推送（addLog→logAndEmit），
+	// 确保 Start/Stop 关键事件统一落盘并在 UI 可见，且不重复投递。
+	log.Printf("%s", msg)
 }
 
-// logAndEmit 写入内存缓存与 UI 回调
+// logAndEmit 写入内存缓存与 UI 回调（v2ray 访问日志与外部 addLog 的入口）。
 func (m *V2rayManager) logAndEmit(msg string) {
 	// 静默运行：短路内存缓存追加与 UI 回调，避免环形缓冲堆积与重绘开销。
 	if !logEnabled.Load() {
@@ -301,7 +405,11 @@ func (m *V2rayManager) logAndEmit(msg string) {
 	m.logMu.Lock()
 	m.appendLogLocked(msg)
 	m.logMu.Unlock()
-	m.emitLog(msg)
+	// UI 回调在此直推；不可复用 emitLog——emitLog 现走日志管线输出，
+	// 管线会再次进入 addLog→logAndEmit，形成无限递归。
+	if fn := m.getOnLog(); fn != nil {
+		fn(msg)
+	}
 }
 
 func (m *V2rayManager) appendLogLocked(msg string) {
@@ -309,10 +417,7 @@ func (m *V2rayManager) appendLogLocked(msg string) {
 	if limit <= 0 {
 		limit = 200
 	}
-	m.logs = append(m.logs, msg)
-	if len(m.logs) > limit {
-		m.logs = m.logs[len(m.logs)-limit:]
-	}
+	m.logs.push(msg, limit)
 }
 
 func (m *V2rayManager) addLog(format string, args ...any) {
@@ -339,20 +444,18 @@ func (m *V2rayManager) initLogHandler() {
 	m.handlerRegistered = true
 }
 
-// GetLogs 获取内存中的日志缓存
+// GetLogs 获取内存中的日志缓存（按时间顺序的副本）
 func (m *V2rayManager) GetLogs() []string {
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
-	copied := make([]string, len(m.logs))
-	copy(copied, m.logs)
-	return copied
+	return m.logs.snapshot()
 }
 
 // ClearLogs 清空内存中的日志缓存
 func (m *V2rayManager) ClearLogs() {
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
-	m.logs = nil
+	m.logs.reset()
 }
 
 func formatConfigForLog(cfgBytes []byte) string {
@@ -490,6 +593,7 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 	}
 	m.instance = instance
 	m.isRunning = true
+	m.closing = false
 	m.mu.Unlock()
 
 	m.emitLog("V2Ray core in-memory instance started successfully.")
@@ -542,26 +646,30 @@ func (m *V2rayManager) Stop() error {
 	}
 
 	done := make(chan error, 1)
+	// 关闭 closingCh 的唯一职责在后台 goroutine：常规返回与 panic 路径各恰好一次，
+	// 保证即使主 select 走了超时放弃分支，通道也会在 Close 完成后被关闭而非永久敞开。
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
+				close(closingCh)
 				done <- fmt.Errorf("close panic: %v", r)
 			}
 		}()
-		done <- inst.Close()
+		err := inst.Close()
+		close(closingCh)
+		done <- err
 	}()
 
 	select {
 	case err := <-done:
-		close(closingCh)
 		if err != nil {
 			m.emitLog(fmt.Sprintf("V2Ray instance close warning: %v", err))
 		} else {
 			m.emitLog("V2Ray core in-memory instance stopped.")
 		}
 	case <-time.After(10 * time.Second):
-		// 超时：放弃等待并返回。closingCh 保持打开，直到后台 Close 完成；
-		// Start 侧检测到 closing=true 时会等待 closingCh（最多 5s）兜底。
+		// 超时：放弃等待并返回。后台 goroutine 会在 Close 完成后关闭 closingCh，
+		// Start 侧检测到 closing=true 时会等待 closingCh（最多 5s）兜底端口未释放。
 		m.emitLog("V2Ray instance close timed out after 10s; proceeding with shutdown")
 	}
 
@@ -651,8 +759,14 @@ func ensureV2rayLogEnabled(configJSON []byte) []byte {
 	if !ok {
 		logObj = make(map[string]interface{})
 		raw["log"] = logObj
+		logObj["loglevel"] = "none"
+	} else if lvl, isStr := logObj["loglevel"].(string); isStr && lvl == "none" {
+		// 快路径：loglevel 已是 none（内嵌模板本身即为 none，几乎必中），
+		// 直接返回原配置，跳过 map 改写与全量重新序列化。
+		return configJSON
+	} else {
+		logObj["loglevel"] = "none"
 	}
-	logObj["loglevel"] = "none"
 
 	if modified, err := json.Marshal(raw); err == nil {
 		return modified

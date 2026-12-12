@@ -27,7 +27,29 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Vet & Test Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.4"
+          cache: true
+          cache-dependency-path: go.sum
+
+      # 测试门禁：vet + 全量单元测试；失败时所有构建 job 跳过，杜绝未验证代码打出产物。
+      - name: Vet all packages
+        run: go vet ./...
+
+      - name: Test all packages
+        run: go test ./...
+
   build-android:
+    needs: [verify]
     if: ${{ github.event_name == 'push' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'android' }}
     runs-on: ubuntu-latest
     steps:
@@ -109,11 +131,15 @@ jobs:
           mkdir -p "$CACHE_DIR" "$WORK_DIR" "$WORK_DIR/compiled"
 
           BT_VERSION="1.17.0"
+          # 官方发布基线哈希（bundletool-all-1.17.0.jar；version 输出确认，防截断/篡改）
+          BT_SHA256="54ebee1f1de8367d9ad26b4672bfb2976b0b12142e15d683fc7b8e254fc6cc1b"
           BUNDLETOOL_CACHE="$CACHE_DIR/bundletool-all-${BT_VERSION}.jar"
-          if [ ! -s "$BUNDLETOOL_CACHE" ]; then
+          # 缓存缺失或哈希不符（损坏/篡改）时重新下载并校验
+          if [ ! -s "$BUNDLETOOL_CACHE" ] || ! echo "${BT_SHA256}  ${BUNDLETOOL_CACHE}" | sha256sum -c - >/dev/null 2>&1; then
             curl -fL --retry 3 --retry-delay 2 \
               -o "${BUNDLETOOL_CACHE}.tmp" \
               "https://github.com/google/bundletool/releases/download/${BT_VERSION}/bundletool-all-${BT_VERSION}.jar"
+            echo "${BT_SHA256}  ${BUNDLETOOL_CACHE}.tmp" | sha256sum -c - >/dev/null
             unzip -t "${BUNDLETOOL_CACHE}.tmp" >/dev/null
             mv "${BUNDLETOOL_CACHE}.tmp" "$BUNDLETOOL_CACHE"
           fi
@@ -122,12 +148,16 @@ jobs:
           chmod +x "$ROOT_DIR/bundletool"
 
           APKTOOL_VERSION="2.9.3"
+          # 官方发布基线哈希（apktool_2.9.3.jar；--version 输出确认，防截断/篡改）
+          APKTOOL_SHA256="7956eb04194300ce0d0a84ad18771eebc94b89fb8d1ddcce8ea4c056818646f4"
           APKTOOL_CACHE="$CACHE_DIR/apktool_${APKTOOL_VERSION}.jar"
           APKTOOL_JAR="$WORK_DIR/apktool.jar"
-          if [ ! -s "$APKTOOL_CACHE" ]; then
+          # 缓存缺失或哈希不符（损坏/篡改）时重新下载并校验
+          if [ ! -s "$APKTOOL_CACHE" ] || ! echo "${APKTOOL_SHA256}  ${APKTOOL_CACHE}" | sha256sum -c - >/dev/null 2>&1; then
             curl -fL --retry 3 --retry-delay 2 \
               -o "${APKTOOL_CACHE}.tmp" \
               "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+            echo "${APKTOOL_SHA256}  ${APKTOOL_CACHE}.tmp" | sha256sum -c - >/dev/null
             unzip -t "${APKTOOL_CACHE}.tmp" >/dev/null
             mv "${APKTOOL_CACHE}.tmp" "$APKTOOL_CACHE"
           fi
@@ -406,6 +436,7 @@ jobs:
             # [变更] 移除 GoOut_Native.aab，不再上传 AAB 文件
 
   build-macos:
+    needs: [verify]
     if: ${{ github.event_name == 'push' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'macos' }}
     runs-on: macos-latest
     steps:
@@ -462,6 +493,7 @@ jobs:
           path: "*.zip"
 
   build-windows:
+    needs: [verify]
     if: ${{ github.event_name == 'push' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'windows' }}
     runs-on: windows-latest
     steps:

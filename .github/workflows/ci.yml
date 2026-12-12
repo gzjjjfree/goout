@@ -26,14 +26,30 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
-      # 仅构建/检查与平台相关的 service 与 data 包，不经过 fyne CLI（避免额外工具链依赖）。
-      - name: Build service package
-        run: go build ./service/...
+      # gofmt 格式门禁：与 AGENTS.md「代码规范 gofmt」一致，CI 上即时拦截未格式化改动。
+      - name: Check gofmt format
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未通过 gofmt："; echo "$unformatted"; exit 1
+          fi
 
-      - name: Vet service & data packages
-        run: go vet ./service/... ./data/...
+      # 全仓库编译检查（core/ui/jni/main 均包含），尽早拦截未提交重构中的编译错误。
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Vet all packages
+        run: go vet ./...
 
       # windows 构建标签下的测试（断言 Windows 10/11 上 windowsMajor==10）
       # 只在 windows runner 上参与编译与执行；ubuntu/macos 上照常跑平台无关用例。
-      - name: Test service & data packages
-        run: go test ./service/... ./data/...
+      - name: Test all packages
+        run: go test ./...
+
+      # golangci-lint 静态检查（默认 linters：errcheck/govet/ineffassign/staticcheck/unused）。
+      - name: Run golangci-lint
+        if: matrix.os == 'ubuntu-latest'
+        uses: golangci/golangci-lint-action@v8
+        with:
+          args: --timeout 5m

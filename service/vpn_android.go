@@ -24,6 +24,7 @@ import (
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <pthread.h>
 
 #define GOOUT_LOG_TAG "GoOutVpnService"
 
@@ -70,12 +71,19 @@ static jclass goout_findVpnServiceClass(JNIEnv *env, jobject activity) {
     return cls;
 }
 
-// g_jvm / g_activity 是 C 全局变量，可能被多个 Go goroutine 通过 JNI 并发访问。
-// 使用 C11 原子类型（_Atomic）保证指针读写的原子性，避免 nil 检查与赋值之间的
-// data race（TSan 可检测）。注意：原子性只保证指针本身不撕裂，不保证"检查后使用"
-// 的复合操作原子性——但这里的模式是"缓存一次、只写不读改写"，原子读写已足够。
+// g_jvm：一次性写入的 JavaVM 缓存，C11 原子类型保证指针读写的原子性即可。
 static _Atomic(JavaVM *) g_jvm = NULL;
-static _Atomic(jobject) g_activity = NULL;
+
+// g_activity：单槽 GlobalRef 生命周期管理，由 g_activity_mu 保护。
+// 不变式：槽内最多一个存活 GlobalRef，且始终指向"最近一次看到的 Activity 实例"。
+// 每次 JNI 入口用 IsSameObject 与槽内实例比较；不同时创建新 GlobalRef 换入槽中，
+// 并由执行交换的线程删除被顶替的旧引用（恰好删除一次：不泄漏、无悬垂）。
+// 删除旧 GlobalRef 只移除本进程的根引用，不影响 Java 侧对旧实例的其他引用，
+// 因此 Activity 重建后旧实例可被正常 GC。注意：若未来有代码需要读取 g_activity，
+// 必须接受"引用可能在下次缓存调用时被顶替删除"的契约（短生命周期使用），
+// 或改由 Go 侧直接传入当前 activity（driver.AndroidContext.Ctx）。
+static jobject g_activity = NULL; // guarded by g_activity_mu
+static pthread_mutex_t g_activity_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void goout_cache_jvm_and_activity(JNIEnv *env, jobject activity) {
     JavaVM *expected_jvm = NULL;
@@ -88,16 +96,54 @@ static void goout_cache_jvm_and_activity(JNIEnv *env, jobject activity) {
             // 其他线程已缓存，丢弃本次结果。
         }
     }
-    if (activity && !atomic_load_explicit(&g_activity, memory_order_acquire)) {
-        jobject globalRef = (*env)->NewGlobalRef(env, activity);
-        if (globalRef) {
-            jobject expected_null = NULL;
-            if (!atomic_compare_exchange_strong_explicit(&g_activity, &expected_null,
-                    globalRef, memory_order_release, memory_order_acquire)) {
-                // 其他线程已缓存，释放本次创建的 GlobalRef 防止泄漏。
-                (*env)->DeleteGlobalRef(env, globalRef);
-            }
-        }
+
+    if (!activity) {
+        return;
+    }
+
+    // 快路径：槽内已是该 Activity 实例（同一 JNI 对象），不产生引用抖动。
+    // IsSameObject 在锁内调用，防止读到刚被其他线程顶替删除的引用（use-after-free）。
+    pthread_mutex_lock(&g_activity_mu);
+    jobject current = g_activity;
+    jboolean same = JNI_FALSE;
+    if (current) {
+        same = (*env)->IsSameObject(env, current, activity);
+    }
+    pthread_mutex_unlock(&g_activity_mu);
+    if (same) {
+        return;
+    }
+
+    // 跟踪最新 Activity 实例：创建新 GlobalRef → 换入槽中 → 释放被顶替的旧引用。
+    jobject newRef = (*env)->NewGlobalRef(env, activity);
+    if (!newRef) {
+        __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "goout_cache_jvm_and_activity: NewGlobalRef failed");
+        return;
+    }
+    pthread_mutex_lock(&g_activity_mu);
+    jobject displaced = g_activity;
+    g_activity = newRef;
+    pthread_mutex_unlock(&g_activity_mu);
+    if (displaced) {
+        // 恰好一次删除：完成交换的线程负责释放旧引用。
+        (*env)->DeleteGlobalRef(env, displaced);
+    }
+}
+
+// goout_release_activity：生命周期收尾钩子——清空槽并释放缓存的 GlobalRef（槽为空时为 no-op）。
+// 由 notifyServiceDestroyed 调用，使引用生命周期与服务会话对齐；后续 JNI 入口会按
+// refresh-on-call 语义重新缓存最新 Activity。envPtr 约定同其他 C 入口：Go 侧以 uintptr_t 传入。
+static void goout_release_activity(uintptr_t envPtr) {
+    JNIEnv *env = (JNIEnv *)envPtr;
+    if (!env) {
+        return;
+    }
+    pthread_mutex_lock(&g_activity_mu);
+    jobject ref = g_activity;
+    g_activity = NULL;
+    pthread_mutex_unlock(&g_activity_mu);
+    if (ref) {
+        (*env)->DeleteGlobalRef(env, ref);
     }
 }
 
@@ -407,6 +453,14 @@ static void androidOpenAppClassification(uintptr_t envPtr, uintptr_t activityPtr
 */
 import "C"
 
+// platformState 是 VPNServiceManager 内嵌的平台专属状态（android 构建）：
+// tunDoneCh 在 StartVPN 创建，供 tun2socks 启动 goroutine 完成后回传结果
+// （nil=成功，非 nil=错误）。StartVPN 必须等该通道关闭后才返回，从而保证
+// active 反映真实状态，避免 UI 在中间态刷新导致 v2ray 按钮停留在禁用态。
+type platformState struct {
+	tunDoneCh chan error
+}
+
 var (
 	androidMu sync.Mutex
 	androidFD int = -1
@@ -421,22 +475,15 @@ func resetFDReadyChannel() {
 	androidMu.Unlock()
 }
 
-// emitLog 通过 activeVPN 的 onLog 回调把消息推入 UI 日志栏（若回调存在）。
-// 同时保留 Go 标准 log 输出，确保 goout.log 文件仍记录完整日志。
+// emitLog 经 Go 标准 log 输出消息，进入与 (*VPNServiceManager).emitLog 相同的
+// 统一日志管线（goout.log 落盘 + 内存环形缓冲 + UI 回调），不再经 activeVPN 的
+// onLog 回调另行推送，避免重复投递。
 func emitLog(format string, args ...any) {
-	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化、
-	// 不写 goout.log、不触发回调，从源头切断日志产生。
+	// 静默运行：惰性求值——先判断开关，关闭时不格式化、不输出日志，从源头切断日志产生。
 	if !isServiceLogEnabled() {
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
-	log.Printf("%s", msg)
-	androidMu.Lock()
-	v := activeVPN
-	androidMu.Unlock()
-	if v != nil && v.onLog != nil {
-		v.onLog(msg)
-	}
+	log.Printf(format, args...)
 }
 
 // WaitForAndroidFD 等待系统授权并建立 TUN 接口后传回真实 FD（超时返回 false）。
@@ -853,7 +900,8 @@ func (v *VPNServiceManager) reportTunDone(err error) {
 }
 
 // notifyServiceDestroyed 由 Java GoOutVpnService 在 onDestroy / onTaskRemoved
-// （系统回收或任务清除）时通过 JNI 调用。
+// （系统回收或任务清除）时通过 JNI 调用。env 为当前 JNI 线程的 JNIEnv（uintptr_t），
+// 用于释放缓存的 Activity GlobalRef（引用生命周期与服务会话对齐）。
 //
 // 背景：Java 侧 sInstance 在 Service 重建后会指向新实例，而 Go 侧 activeVPN
 // 仍指向旧会话的 manager，导致 tun2socks 在过期 fd 上
@@ -864,7 +912,7 @@ func (v *VPNServiceManager) reportTunDone(err error) {
 // 避免死锁。在 androidMu 持有期间完成对 activeVPN/androidFD/fdReadyCh 的
 // 原子读取与清除，然后在同一临界区内嵌套获取 v.mu 完成 manager 状态重置，
 // 消除两次加锁之间的 TOCTOU 窗口。
-func notifyServiceDestroyed() {
+func notifyServiceDestroyed(env uintptr) {
 	androidMu.Lock()
 	v := activeVPN
 	activeVPN = nil
@@ -891,6 +939,11 @@ func notifyServiceDestroyed() {
 		default:
 		}
 	}
+
+	// 释放缓存的 Activity GlobalRef：引用生命周期与服务会话对齐，避免旧实例被
+	// 永久钉住；后续 JNI 入口会按 refresh-on-call 语义重新缓存最新 Activity。
+	// 注意放在 v == nil 早退之前，保证无论是否有活跃 manager 都执行清理。
+	C.goout_release_activity(C.uintptr_t(env))
 
 	if v == nil {
 		emitLog("[Android-VPN] notifyServiceDestroyed: no active VPN manager, nothing to clean up")
@@ -958,7 +1011,7 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeStartVPNWithFD(env uintptr, 
 //export Java_com_gzjjjfree_goout_GoOutVpnService_nativeNotifyServiceDestroyed
 func Java_com_gzjjjfree_goout_GoOutVpnService_nativeNotifyServiceDestroyed(env uintptr, thiz uintptr) {
 	emitLog("[Android-JNI] nativeNotifyServiceDestroyed called")
-	notifyServiceDestroyed()
+	notifyServiceDestroyed(env)
 }
 
 // JNI 桥接: 用户拒绝或取消 VPN 授权，或建立接口失败

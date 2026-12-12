@@ -15,9 +15,38 @@ import (
 // numPrefixRe 剥离 networksetup -listallnetworkservices 输出每行开头的数字序号前缀（如 "1. "、"2. "）。
 var numPrefixRe = regexp.MustCompile(`^\d+\.\s+`)
 
-// darwinCmdTimeout 限制单次 networksetup 调用的时长，避免命令挂起时
-// StartVPN/StopVPN 持有 v.mu 无限阻塞导致 UI 按钮永久禁用。
+// darwinCmdTimeout 限制单次 networksetup 调用的时长：命令虽已移出 v.mu 临界区
+// （proxyMu 串行化），仍可能长时间占用 proxyMu 并拖住调用方 goroutine，
+// 超时兜底避免 UI 按钮长时间处于禁用态（与 windows 侧一致）。
 const darwinCmdTimeout = 15 * time.Second
+
+// platformState 是 VPNServiceManager 内嵌的平台专属状态（darwin 构建）：
+// proxyBackups 保存启动前各网络服务的原始代理配置，StopVPN 时用于恢复用户
+// 手动配置的代理。读写仅在 StartVPN/StopVPN 持有 proxyMu 期间进行
+// （两者全程持 proxyMu），无需额外锁。
+type platformState struct {
+	proxyBackups []darwinProxyBackup
+}
+
+// darwinProxyBackup 记录单个网络服务上用户原有的代理配置，
+// 用于 StopVPN 时恢复，避免 GoOut 退出后用户手动配置的代理被永久清除。
+// 仅 darwin 平台使用（备份/恢复逻辑见本文件）。
+type darwinProxyBackup struct {
+	service string
+	// 以下字段为备份时的原始状态；nil 表示备份失败（恢复时跳过该项）。
+	webEnabled       *bool
+	webHost          *string
+	webPort          *string
+	secureWebEnabled *bool
+	secureWebHost    *string
+	secureWebPort    *string
+	socksEnabled     *bool
+	socksHost        *string
+	socksPort        *string
+	ftpEnabled       *bool
+	ftpHost          *string
+	ftpPort          *string
+}
 
 // runCommand 执行外部命令并返回合并输出，带超时保护。
 func runCommand(name string, args ...string) ([]byte, error) {
@@ -186,22 +215,29 @@ func boolToOnOff(b bool) string {
 
 // StartVPN enables macOS System Proxy pointing to the local proxy address (mirroring Windows System Proxy implementation).
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// 整段 "备份 → 逐服务设代理" 命令序列由 proxyMu 串行化，且不持有 v.mu：
+	// networksetup（每步可达 15s）不再拖住 v.mu，IsRunning()/updateStatus 仅短暂争锁。
+	v.proxyMu.Lock()
+	defer v.proxyMu.Unlock()
 
+	v.mu.Lock()
 	if v.active {
+		v.mu.Unlock()
 		return nil
 	}
+	v.mu.Unlock()
 
 	v.emitLog("[macOS-SystemProxy] Enabling macOS System Proxy: %s", socksAddr)
 
 	isHttp, host, port := CheckHttpInbound(socksAddr)
 
+	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
 	services := getActiveNetworkServices()
 	successCount := 0
 	var lastErr error
 
 	// 若上次 StopVPN 因失败未清理备份，先尝试恢复旧备份，避免备份累积。
+	// v.proxyBackups 的读写由 proxyMu 串行保护（不再依赖持有 v.mu）。
 	if len(v.proxyBackups) > 0 {
 		v.emitLog("[macOS-SystemProxy] WARNING: stale proxy backups from previous run; attempting restore first")
 		for _, backup := range v.proxyBackups {
@@ -294,69 +330,81 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 			successCount, len(services), lastErr)
 	}
 
+	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
+	v.mu.Lock()
 	v.socksHost = socksAddr
 	v.active = true
 	v.notifyStateChange()
+	v.mu.Unlock()
 	v.emitLog("[macOS-SystemProxy] macOS System Proxy enabled successfully.")
 	return nil
 }
 
 // StopVPN disables macOS System Proxy and restores direct connection.
 func (v *VPNServiceManager) StopVPN() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// 整段 "关代理 → 恢复备份" 命令序列由 proxyMu 串行化，且不持有 v.mu。
+	v.proxyMu.Lock()
+	defer v.proxyMu.Unlock()
 
+	v.mu.Lock()
 	if !v.active {
+		v.mu.Unlock()
 		return nil
 	}
+	v.mu.Unlock()
 
 	v.emitLog("[macOS-SystemProxy] Disabling macOS System Proxy...")
 
+	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
 	services := getActiveNetworkServices()
-	failCount := 0
+	// 只统计"关闭"操作的失败：阈值 len(services)*4 恰好对应每服务可关的 4 类代理
+	// state；恢复失败的计数不再混入（见下方注释），保证判定精确。
+	disableFails := 0
 	var lastErr error
 
 	for _, svc := range services {
 		if err := runCommandRun("networksetup", "-setwebproxystate", svc, "off"); err != nil {
 			v.emitLog("[macOS-SystemProxy] Failed to disable web proxy on %s: %v", svc, err)
-			failCount++
+			disableFails++
 			lastErr = err
 		}
 		if err := runCommandRun("networksetup", "-setsecurewebproxystate", svc, "off"); err != nil {
 			v.emitLog("[macOS-SystemProxy] Failed to disable secure web proxy on %s: %v", svc, err)
-			failCount++
+			disableFails++
 			lastErr = err
 		}
 		if err := runCommandRun("networksetup", "-setsocksfirewallproxystate", svc, "off"); err != nil {
 			v.emitLog("[macOS-SystemProxy] Failed to disable socks firewall proxy on %s: %v", svc, err)
-			failCount++
+			disableFails++
 			lastErr = err
 		}
 		if err := runCommandRun("networksetup", "-setftpproxystate", svc, "off"); err != nil {
 			v.emitLog("[macOS-SystemProxy] Failed to disable ftp proxy on %s: %v", svc, err)
-			failCount++
+			disableFails++
 			lastErr = err
 		}
 	}
 
 	// 恢复用户原有代理配置（GoOut 启动前的备份），避免清除用户手动设置的代理。
+	// 恢复失败已由 restoreServiceProxy 逐项记录日志；不计入"全部关闭失败"判定，
+	// 也不覆盖 lastErr，避免污染 disable 失败的报错信息。
 	for _, backup := range v.proxyBackups {
-		if err := v.restoreServiceProxy(backup); err != nil {
-			failCount++
-			lastErr = err
-		}
+		_ = v.restoreServiceProxy(backup)
 	}
 	v.proxyBackups = nil
 
 	// 全部关闭操作都失败时返回错误，避免 UI 显示"已停止"但系统代理仍指向
 	// 已关闭的 v2ray 端口，导致全部流量黑洞。
-	if failCount > 0 && len(services) > 0 && failCount >= len(services)*4 {
+	if disableFails > 0 && len(services) > 0 && disableFails >= len(services)*4 {
 		v.emitLog("[macOS-SystemProxy] ERROR: failed to disable system proxy on all services: %v", lastErr)
 		return fmt.Errorf("failed to disable macOS system proxy: %w", lastErr)
 	}
 
+	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
+	v.mu.Lock()
 	v.active = false
 	v.notifyStateChange()
+	v.mu.Unlock()
 	v.emitLog("[macOS-SystemProxy] macOS System Proxy disabled successfully.")
 	return nil
 }

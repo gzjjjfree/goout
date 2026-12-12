@@ -256,6 +256,63 @@ func TestMergeConfigTemplateOutbounds(t *testing.T) {
 	}
 	mux, ok := cdn["mux"].(map[string]interface{})
 	if !ok || mux["enabled"] != true {
-		t.Errorf("expected overridden mux.enabled=true, got %v", cdn["mux"])
+		t.Errorf("expected overridden mux.enabled=true, got %v", mux)
+	}
+}
+
+// TestNormalizeInboundsProtocol 验证 Android 平台入站协议归一为 socks、其余字段保留，
+// 非 Android 平台原样透传；损坏 JSON / 无 inbounds 时不静默改写。
+func TestNormalizeInboundsProtocol(t *testing.T) {
+	httpCfg := []byte(`{
+		"inbounds": [
+			{"tag": "gz", "port": 10909, "listen": "127.0.0.1", "protocol": "http"},
+			{"tag": "all", "port": 10910, "listen": "127.0.0.1", "protocol": "http"}
+		],
+		"dns": {"servers": ["localhost"]}
+	}`)
+
+	// Android：全部入站归一为 socks，tag/port/listen 保留。
+	out := normalizeInboundsProtocol(httpCfg, true)
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("normalized output must be valid JSON: %v", err)
+	}
+	inbounds, ok := parsed["inbounds"].([]interface{})
+	if !ok || len(inbounds) != 2 {
+		t.Fatalf("expected two inbounds after normalization, got %v", parsed["inbounds"])
+	}
+	for i, item := range inbounds {
+		ib := item.(map[string]interface{})
+		if ib["protocol"] != "socks" {
+			t.Errorf("inbound[%d]: expected protocol 'socks', got %v", i, ib["protocol"])
+		}
+		if ib["tag"] == nil || ib["port"] == nil || ib["listen"] == nil {
+			t.Errorf("inbound[%d]: tag/port/listen must be preserved, got %v", i, ib)
+		}
+	}
+	if _, exists := parsed["dns"]; !exists {
+		t.Errorf("unrelated top-level fields must be preserved")
+	}
+
+	// 幂等：已为 socks 时不再重复改写。
+	out2 := normalizeInboundsProtocol(out, true)
+	if string(out2) != string(out) {
+		t.Errorf("expected idempotent no-op on already-normalized config")
+	}
+
+	// 非 Android：原样返回（含 http 协议）。
+	same := normalizeInboundsProtocol(httpCfg, false)
+	if string(same) != string(httpCfg) {
+		t.Errorf("non-Android platform must pass config through verbatim")
+	}
+
+	// 损坏 JSON / 缺失 inbounds：原样返回，不静默改写。
+	bad := []byte(`{incomplete`)
+	if got := normalizeInboundsProtocol(bad, true); string(got) != string(bad) {
+		t.Errorf("malformed config must pass through unchanged")
+	}
+	noInbounds := []byte(`{"dns": {"servers": ["localhost"]}}`)
+	if got := normalizeInboundsProtocol(noInbounds, true); string(got) != string(noInbounds) {
+		t.Errorf("config without inbounds must pass through unchanged")
 	}
 }

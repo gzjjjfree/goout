@@ -131,10 +131,16 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 				insertErr = fmt.Errorf("tun2socks engine.Insert panic: %v", r)
 			}
 		}()
+		// LogLevel 随日志开关切换：静默时传 "silent"（tun2socks ParseLevel 合法值），
+		// 引擎日志源头静默，消除格式化与 stdout 管道输出开销；开启日志时保持 "info"。
+		logLevel := "info"
+		if !enabled {
+			logLevel = "silent"
+		}
 		engine.Insert(&engine.Key{
 			Device:   deviceStr,
 			Proxy:    proxyURL,
-			LogLevel: "info",
+			LogLevel: logLevel,
 		})
 	}()
 	if insertErr != nil {

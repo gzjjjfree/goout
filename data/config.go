@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // ============================================================================
@@ -102,7 +103,89 @@ func writeFileIfContentChanged(path string, content []byte) error {
 			}
 		}
 	}
-	return os.WriteFile(path, content, 0644)
+	// 写入走原子临时文件+rename 路径（见 WriteFileAtomic），避免崩溃时截断 geosite.dat 等大资源。
+	return WriteFileAtomic(path, content)
+}
+
+// WriteFileAtomic 以"同目录临时文件 + 原子 rename"方式将 content 写入 path：
+// 写入中途崩溃/断电只会残留临时文件，目标文件保持原有完整内容，
+// 避免直接 os.WriteFile 原地覆盖导致 JSON/配置截断。成功后目标文件权限为 0644。
+func WriteFileAtomic(path string, content []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".goout-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if _, err := tmp.Write(content); err != nil {
+		return fail(err)
+	}
+	// 先 Sync 再 Close，确保 rename 前内容已落盘，避免断电后暴露空文件。
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	// CreateTemp 默认 0600，对齐原直接写入的 0644 惯例。
+	if err := tmp.Chmod(0644); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename temp file to %s: %w", path, err)
+	}
+	return nil
+}
+
+// NormalizeInboundsProtocol 在 Android 平台把所有 inbounds 的 protocol 归一为 "socks"：
+// TUN 路径下 tun2socks 对上游入站只说 SOCKS5（jni/tun2socks.go 把裸地址包装为 socks5://），
+// 而内嵌模板的入站是 http——两者失配会导致 VPN 流量黑洞。归一化保证 Android 上无论
+// 新装还是存量 goout.json 都与 SOCKS5 链路一致；非 Android 平台保持用户选择的协议不变。
+// 解析失败/无 inbounds 时原样返回（自愈交给 v2ray 层与 UI 校验），不静默改写损坏配置。
+func NormalizeInboundsProtocol(configBytes []byte) []byte {
+	return normalizeInboundsProtocol(configBytes, isAndroidPlatform())
+}
+
+var isAndroidPlatform = func() bool { return runtime.GOOS == "android" }
+
+func normalizeInboundsProtocol(configBytes []byte, android bool) []byte {
+	if !android {
+		return configBytes
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(configBytes, &raw); err != nil {
+		return configBytes
+	}
+	inbounds, ok := raw["inbounds"].([]interface{})
+	if !ok || len(inbounds) == 0 {
+		return configBytes
+	}
+	changed := false
+	for _, item := range inbounds {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		proto, _ := entry["protocol"].(string)
+		if strings.ToLower(strings.TrimSpace(proto)) != "socks" {
+			entry["protocol"] = "socks"
+			changed = true
+		}
+	}
+	if !changed {
+		return configBytes
+	}
+	out, err := json.MarshalIndent(raw, "", "    ")
+	if err != nil {
+		return configBytes
+	}
+	return out
 }
 
 // EnsureGeositeDat 确保 geosite.dat 在运行时写入且仅写入与运行文件同目录下，并设置 v2ray.location.asset 环境变量。
@@ -179,17 +262,36 @@ type Config struct {
 	ThemeMode string `json:"theme_mode"`
 }
 
-func getWritableDir(subPath ...string) string {
+var (
+	// writableDirOnce 保证可写目录解析（候选枚举 + MkdirAll + 写入探测文件）每进程仅执行一次并缓存：
+	// Android 上 getTargetDir→getWritableDir 会经 ResolvePath/EnsureGeositeDat/DefaultConfig 等反复触发，
+	// 此前每次调用都全量重算；目录在进程生命周期内不变，缓存后后续调用零开销。
+	writableDirOnce sync.Once
+	writableDir     string
+)
+
+// getWritableDir 返回本进程的可写目录（首次调用时解析并缓存）。
+func getWritableDir() string {
+	writableDirOnce.Do(func() {
+		writableDir = resolveWritableDir()
+	})
+	return writableDir
+}
+
+// resolveWritableDir 按优先级枚举候选目录（UserCacheDir → UserHomeDir → TempDir），
+// 返回第一个绝对定位、MkdirAll 成功且写入测试通过的目录；全部失败则回退
+// TempDir/goout（尽力创建）。
+func resolveWritableDir() string {
 	candidates := []string{}
 
 	if cache, err := os.UserCacheDir(); err == nil && cache != "" && filepath.IsAbs(cache) {
 		if strings.HasPrefix(cache, "/data") {
 			pkgDir := filepath.Dir(cache)
 			if filepath.IsAbs(pkgDir) {
-				candidates = append(candidates, filepath.Join(append([]string{pkgDir, "files"}, subPath...)...))
+				candidates = append(candidates, filepath.Join(pkgDir, "files"))
 			}
 		}
-		candidates = append(candidates, filepath.Join(append([]string{cache}, subPath...)...))
+		candidates = append(candidates, cache)
 	}
 
 	if home, err := os.UserHomeDir(); err == nil && home != "" && filepath.IsAbs(home) {
@@ -199,15 +301,15 @@ func getWritableDir(subPath ...string) string {
 				pkgDir = filepath.Dir(home)
 			}
 			if filepath.IsAbs(pkgDir) {
-				candidates = append(candidates, filepath.Join(append([]string{pkgDir, "files"}, subPath...)...))
+				candidates = append(candidates, filepath.Join(pkgDir, "files"))
 			}
 		} else {
-			candidates = append(candidates, filepath.Join(append([]string{home, ".goout"}, subPath...)...))
+			candidates = append(candidates, filepath.Join(home, ".goout"))
 		}
 	}
 
 	if tmp := os.TempDir(); tmp != "" && filepath.IsAbs(tmp) {
-		candidates = append(candidates, filepath.Join(append([]string{tmp, "goout"}, subPath...)...))
+		candidates = append(candidates, filepath.Join(tmp, "goout"))
 	}
 
 	for _, dir := range candidates {
@@ -223,7 +325,7 @@ func getWritableDir(subPath ...string) string {
 		}
 	}
 
-	fallback := filepath.Join(append([]string{os.TempDir(), "goout"}, subPath...)...)
+	fallback := filepath.Join(os.TempDir(), "goout")
 	_ = os.MkdirAll(fallback, 0700)
 	return fallback
 }
@@ -253,7 +355,7 @@ func DefaultConfig() (*Config, error) {
 	configPath := filepath.Join(configDir, "goout.json")
 
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		if err := os.WriteFile(configPath, defaultConfigFile, 0644); err != nil {
+		if err := WriteFileAtomic(configPath, defaultConfigFile); err != nil {
 			return nil, fmt.Errorf("failed to write default config %s: %w", configPath, err)
 		}
 	}
@@ -304,7 +406,7 @@ func SaveConfig(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return WriteFileAtomic(path, data)
 }
 
 func GetDefaultConfigBytes() []byte {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -75,22 +76,47 @@ func CheckHttpInbound(socksAddr string) (bool, string, string) {
 	return isHttp, proxyHost, proxyPort
 }
 
-var (
-	serviceLogHookMu     sync.Mutex
-	globalServiceLogHook func(string)
+// firstConfiguredInboundProtocol 返回 goout.json（CWD 与可执行目录，搜索顺序同 CheckHttpInbound）
+// 中第一个入站的协议（小写），无可用入站时返回 ""。供平台相关警告判断实际生效的入站协议使用。
+func firstConfiguredInboundProtocol() string {
+	seen := make(map[string]bool)
+	for _, path := range []string{"goout.json", data.ResolvePath("goout.json")} {
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		content, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var raw map[string]interface{}
+		if json.Unmarshal(content, &raw) != nil {
+			continue
+		}
+		inbounds, ok := raw["inbounds"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, ib := range inbounds {
+			entry, ok := ib.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			proto, _ := entry["protocol"].(string)
+			if trimmed := strings.TrimSpace(proto); trimmed != "" {
+				return strings.ToLower(trimmed)
+			}
+		}
+	}
+	return ""
+}
 
+var (
 	// serviceLogEnabled 是 service 包内部的日志开关副本（atomic.Bool）。
-	// 由 core.GetManager 在初始化时通过 SetServiceLogEnabled 同步，
+	// 由 core.SetLogEnabled / GetManager 初始化时通过 SetServiceLogEnabled 同步，
 	// 避免 service → core 的循环导入。false 时 emitLog 在源头短路。
 	serviceLogEnabled atomic.Bool
 )
-
-// SetGlobalServiceLogHook 设置全局服务日志钩子（例如接入 core.V2rayManager.addLog 统一过滤与缓存）
-func SetGlobalServiceLogHook(fn func(string)) {
-	serviceLogHookMu.Lock()
-	globalServiceLogHook = fn
-	serviceLogHookMu.Unlock()
-}
 
 // SetServiceLogEnabled 同步日志开关到 service 包内部副本。
 // 由 core 包在初始化/切换时调用，避免循环导入。
@@ -103,52 +129,31 @@ func isServiceLogEnabled() bool {
 	return serviceLogEnabled.Load()
 }
 
-// darwinProxyBackup 记录单个网络服务上用户原有的代理配置，
-// 用于 StopVPN 时恢复，避免 GoOut 退出后用户手动配置的代理被永久清除。
-// 仅 darwin 平台使用（备份/恢复逻辑见 vpn_darwin.go）。
-type darwinProxyBackup struct {
-	service string
-	// 以下字段为备份时的原始状态；nil 表示备份失败（恢复时跳过该项）。
-	webEnabled       *bool
-	webHost          *string
-	webPort          *string
-	secureWebEnabled *bool
-	secureWebHost    *string
-	secureWebPort    *string
-	socksEnabled     *bool
-	socksHost        *string
-	socksPort        *string
-	ftpEnabled       *bool
-	ftpHost          *string
-	ftpPort          *string
-}
-
 // VPNServiceManager handles cross-platform VPN/TUN lifecycle and routing configuration.
 type VPNServiceManager struct {
-	mu         sync.Mutex
-	active     bool
+	mu     sync.Mutex
+	active bool
+
+	// proxyMu 串行化 Windows/darwin 的 StartVPN/StopVPN "外部命令序列"：
+	// 代理设置/恢复的整段外部命令（powershell/networksetup，每步可达 15s）在此锁内执行但**不持有 v.mu**，
+	// 避免长时命令阻塞 IsRunning()/updateStatus() 等 v.mu 上的短临界区。
+	proxyMu sync.Mutex
+
 	starting   bool
 	generation uint64
 	tunIP      string
 	gateway    string
 	socksHost  string
 	socksAddr  string
-	onLog      func(string)
 
-	// proxyBackups 保存 macOS 路径下启动前各网络服务的原始代理配置，
-	// StopVPN 时用于恢复用户手动配置的代理。仅 darwin 平台使用，
-	// 元素类型为 darwinProxyBackup（定义于 vpn_darwin.go）。
-	proxyBackups []darwinProxyBackup
+	// platformState 承载平台专属状态字段，由各平台文件（vpn_android.go / vpn_darwin.go /
+	// vpn_windows.go / vpn_stub.go）分别定义并匿名内嵌：共享代码不访问其内部字段，
+	// 平台差异收敛在各自 build-tag 文件中，避免共享结构携带跨平台无关的专属字段。
+	platformState
 
 	// onStateChange 在 active/starting 状态变化时被调用，用于通知 UI 刷新按钮状态。
 	// 调用方应在回调内部通过 fyne.Do 包装 UI 更新，避免在后台 goroutine 中直接操作 UI。
 	onStateChange func()
-
-	// tunDoneCh 在 Android 路径下由 StartVPN 创建，供 tun2socks 启动 goroutine
-	// 完成后回传结果（nil=成功，非 nil=错误）。StartVPN 必须等该通道关闭后
-	// 才返回，从而保证 active 反映真实状态，避免 UI 在中间态刷新导致 v2ray 按钮
-	// 停留在禁用态。非 Android 平台不使用该字段。
-	tunDoneCh chan error
 }
 
 // SetOnStateChange 设置状态变化回调。回调在状态变化后被调用，
@@ -198,11 +203,10 @@ func (v *VPNServiceManager) isActiveForGeneration(gen uint64) bool {
 	return v.active && v.generation == gen
 }
 
-func NewVPNServiceManager(tunIP, gateway string, onLog func(string)) *VPNServiceManager {
+func NewVPNServiceManager(tunIP, gateway string) *VPNServiceManager {
 	return &VPNServiceManager{
 		tunIP:   tunIP,
 		gateway: gateway,
-		onLog:   onLog,
 	}
 }
 
@@ -218,24 +222,14 @@ func (v *VPNServiceManager) IsRunning() bool {
 	return v.active
 }
 
-// emitLog 通过全局日志钩子或 onLog 回调把消息推入统一日志系统与 UI 日志栏。
-// 同时保留 Go 标准 log 输出，确保 goout.log 文件仍记录完整日志。
+// emitLog 经 Go 标准 log 输出消息：生产环境由 SetupLogCapture 把标准 log 输出
+// 重定向到 core 的 logWriter，统一完成 goout.log 落盘、内存环形缓冲与 UI 回调
+// 推送（log.Printf → logWriter.Write → addLog 单管线）。不再经 hook/onLog 二路
+// 分发，避免同一消息被重复投递到 UI 与环形缓冲。
 func (v *VPNServiceManager) emitLog(format string, args ...any) {
-	// 静默运行：惰性求值——先判断开关，关闭时不做 fmt.Sprintf 格式化、
-	// 不写 goout.log、不触发钩子/回调，从源头切断日志产生。
+	// 静默运行：惰性求值——先判断开关，关闭时不格式化、不输出日志，从源头切断日志产生。
 	if !isServiceLogEnabled() {
 		return
 	}
-	msg := fmt.Sprintf(format, args...)
-	log.Printf("%s", msg)
-
-	serviceLogHookMu.Lock()
-	hook := globalServiceLogHook
-	serviceLogHookMu.Unlock()
-
-	if hook != nil {
-		hook(msg)
-	} else if v.onLog != nil {
-		v.onLog(msg)
-	}
+	log.Printf(format, args...)
 }

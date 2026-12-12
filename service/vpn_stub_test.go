@@ -14,7 +14,7 @@ func TestStubStartVPN_LinuxStubError(t *testing.T) {
 		t.Skip("Linux stub test only runs on linux")
 	}
 
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	err := v.StartVPN("127.0.0.1:10908")
 	if err == nil {
 		t.Errorf("expected error on linux stub StartVPN, got nil")
@@ -25,7 +25,7 @@ func TestStubStartVPN_LinuxStubError(t *testing.T) {
 }
 
 func TestStubStopVPN_NotRunning(t *testing.T) {
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	err := v.StopVPN()
 	if err != nil {
 		t.Errorf("expected nil error when stopping non-running VPN, got %v", err)
@@ -40,7 +40,7 @@ func TestStubStartVPN_Idempotent(t *testing.T) {
 		t.Skip("Linux stub test only runs on linux")
 	}
 
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 	// 第一次 StartVPN 失败（Linux stub），active 保持 false
 	_ = v.StartVPN("127.0.0.1:10908")
 	// 第二次调用应返回 nil（因为 active 仍为 false，会再次尝试并失败）
@@ -58,7 +58,7 @@ func TestStubStartVPN_Concurrent(t *testing.T) {
 		t.Skip("Linux stub test only runs on linux")
 	}
 
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 
 	var wg sync.WaitGroup
 	const goroutines = 8
@@ -90,7 +90,7 @@ func TestStubStartVPN_Concurrent(t *testing.T) {
 
 // TestStubStopVPN_Concurrent 验证并发 StopVPN 幂等且无数据竞争。
 func TestStubStopVPN_Concurrent(t *testing.T) {
-	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1", nil)
+	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 
 	var wg sync.WaitGroup
 	const goroutines = 8

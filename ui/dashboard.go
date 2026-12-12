@@ -8,12 +8,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -36,46 +36,146 @@ const (
 
 func sanitizeDashboardLine(line string) string {
 	cleaned := strings.TrimRight(line, "\r\n")
-	if len(cleaned) > dashboardMaxLineChars {
-		return cleaned[:dashboardMaxLineChars] + "...(截断)"
+	if len(cleaned) <= dashboardMaxLineChars {
+		return cleaned
 	}
-	return cleaned
+	// 按字节上限截断，但在 rune 边界处停止：切点落在多字节字符
+	// （如中文）中间时丢弃该残缺字符，避免尾部出现乱码替换符。
+	var b strings.Builder
+	b.Grow(dashboardMaxLineChars + len("...(截断)"))
+	n := 0
+	for _, r := range cleaned {
+		w := utf8.RuneLen(r)
+		if n+w > dashboardMaxLineChars {
+			break
+		}
+		b.WriteRune(r)
+		n += w
+	}
+	return b.String() + "...(截断)"
 }
 
-func appendBoundedLogLines(existing []string, rawMsgs []string) []string {
-	for _, msg := range rawMsgs {
+// logRing 固定容量 UI 日志环形缓冲（与 core 的 logRing 同型设计）：buf 恰好持有
+// dashboardMaxLogLines 个槽位，head 指向下一个写入槽。push 原位覆写——零拷贝、无底层
+// 数组扩容，满时最旧行被顶替即释放；内存恒定上限。方法非并发安全，由调用方持 logMu。
+type logRing struct {
+	buf   []string
+	head  int // 下一个写入槽下标（mod len(buf)）
+	count int // 有效行数
+}
+
+func (r *logRing) push(msg string) {
+	if r.buf == nil {
+		r.buf = make([]string, dashboardMaxLogLines)
+	}
+	n := len(r.buf)
+	r.buf[r.head] = msg
+	r.head = (r.head + 1) % n
+	if r.count < n {
+		r.count++
+	}
+}
+
+// appendRaw 将 msgs 按换行拆分、逐行 sanitize 后忽略空行，按顺序写入环形缓冲。
+func (r *logRing) appendRaw(msgs []string) {
+	for _, msg := range msgs {
 		for _, part := range strings.Split(msg, "\n") {
 			line := sanitizeDashboardLine(part)
 			if line == "" {
 				continue
 			}
-			existing = append(existing, line)
+			r.push(line)
 		}
 	}
-	if len(existing) > dashboardMaxLogLines {
-		existing = existing[len(existing)-dashboardMaxLogLines:]
+}
+
+// joined 返回按时间顺序（最旧 → 最新）以换行连接的文本，空缓冲返回空串。
+func (r *logRing) joined() string {
+	if r.count == 0 {
+		return ""
 	}
-	return existing
+	var b strings.Builder
+	n := len(r.buf)
+	start := (r.head - r.count + n) % n
+	for i := 0; i < r.count; i++ {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(r.buf[(start+i)%n])
+	}
+	return b.String()
+}
+
+// reset 清空全部行并释放底层数组。
+func (r *logRing) reset() {
+	r.buf = nil
+	r.head = 0
+	r.count = 0
+}
+
+// drainLogChan 非阻塞地读取并返回 ch 中当前缓冲的全部消息（按读取顺序）；
+// 通道为空时立即返回。内部做滑动窗口截断，避免一次性持有过期日志。
+func drainLogChan(ch chan string) []string {
+	var batch []string
+	for {
+		select {
+		case msg := <-ch:
+			batch = append(batch, msg)
+			if len(batch) >= dashboardMaxLogLines*2 {
+				batch = batch[len(batch)-dashboardMaxLogLines:]
+			}
+		default:
+			return batch
+		}
+	}
 }
 
 // resolveSharedV2RayConfig 统一解析 V2Ray 配置文件与入站端口，供 V2Ray 与 VPN 共同使用。
+// resolveProxyApps 计算最终生效的代理 APP 白名单并同步到 service 层（单一事实来源，
+// 供 VPN 启动与设置保存共用）。优先级：Java 侧持久化白名单（AppClassificationStore，
+// 用户分类勾选的最终结果）优先；读不到或为空时回退 cfg.ProxyApps。无论最终列表是否为空都调用
+// service.SetProxyApps（含空列表），以清空 Java 侧可能残留的旧白名单。平台分发由 service 层
+// build-tag 实现收敛：非 Android 上 GetProxyAppsJson 返回空数组、SetProxyApps 为 no-op，
+// 本函数自然回退 cfg.ProxyApps 原值且无任何副作用。返回最终生效列表供调用方更新配置。
+func resolveProxyApps(cfg *data.Config) []string {
+	final := cfg.ProxyApps
+	persistedJson, perr := service.GetProxyAppsJson()
+	if perr == nil && persistedJson != "" && persistedJson != "[]" {
+		var persisted []string
+		if jsonErr := json.Unmarshal([]byte(persistedJson), &persisted); jsonErr == nil && len(persisted) > 0 {
+			final = persisted
+			log.Printf("[ProxyApps] Using persisted whitelist from AppClassificationStore (%d apps)", len(persisted))
+		}
+	}
+	if serr := service.SetProxyApps(final); serr != nil {
+		log.Printf("[ProxyApps] SetProxyApps warning: %v", serr)
+	}
+	return final
+}
+
 func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 	configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
 	cfg.V2RayConfigPath = configPath
 
 	configBytes, err := os.ReadFile(configPath)
 	if err != nil {
-		dir := filepath.Dir(configPath)
-		if dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0755)
-		}
-		defaultBytes := data.GetDefaultConfigBytes()
-		if writeErr := os.WriteFile(configPath, defaultBytes, 0644); writeErr != nil {
-			return configPath, nil, cfg.SocksPort, err
-		}
-		configBytes, err = os.ReadFile(configPath)
-		if err != nil {
-			return configPath, nil, cfg.SocksPort, err
+		if os.IsNotExist(err) {
+			// 文件不存在：创建目录并写入默认配置
+			dir := filepath.Dir(configPath)
+			if dir != "" && dir != "." {
+				_ = os.MkdirAll(dir, 0755)
+			}
+			defaultBytes := data.GetDefaultConfigBytes()
+			if writeErr := data.WriteFileAtomic(configPath, defaultBytes); writeErr != nil {
+				return configPath, nil, cfg.SocksPort, err
+			}
+			configBytes, err = os.ReadFile(configPath)
+			if err != nil {
+				return configPath, nil, cfg.SocksPort, err
+			}
+		} else {
+			// 读取失败（权限、IO 错误等）：提示而非覆写
+			return configPath, nil, cfg.SocksPort, fmt.Errorf("读取配置文件失败：%w", err)
 		}
 	}
 
@@ -98,7 +198,33 @@ func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 	}
 	cfg.SocksPort = socksPort
 
-	return configPath, configBytes, socksPort, nil
+	// Android 平台归一化入站协议为 socks（TUN→tun2socks 仅说 SOCKS5）；非 Android 原样返回。
+	return configPath, data.NormalizeInboundsProtocol(configBytes), socksPort, nil
+}
+
+// writeGooutLineSelection 是 line_selection 写入 v2ray 配置（goout.json）的唯一入口：
+// 读取文件、替换/设置 line_selection 字段并原子写回。初始化同步（syncLineSelectionToConfig）
+// 与用户主动切换线路共用本函数，消除两处手工对齐的重复 JSON 操作；字段值已一致时跳过
+// 写盘（抑制冗余 IO）。goout.json 是生效事实来源（data.EnsureResultJSON / SetLineSelectionAndWriteResult
+// 均据此选择 result 文件），cfg.LineSelection 仅为 UI/持久化镜像，在同一变更点同步更新。
+func writeGooutLineSelection(configPath, lineSelection string) error {
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("读取配置文件失败: %w", err)
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(content, &raw); err != nil {
+		return fmt.Errorf("解析配置文件失败 %s: %w", configPath, err)
+	}
+	if current, ok := raw["line_selection"].(string); ok && current == lineSelection {
+		return nil
+	}
+	raw["line_selection"] = lineSelection
+	outBytes, err := json.MarshalIndent(raw, "", "    ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
+	}
+	return data.WriteFileAtomic(configPath, outBytes)
 }
 
 func syncLineSelectionToConfig(cfg *data.Config) {
@@ -110,27 +236,8 @@ func syncLineSelectionToConfig(cfg *data.Config) {
 		lineSelection = "移动线路"
 	}
 
-	content, err := os.ReadFile(configPath)
-	if err != nil {
-		log.Printf("[LineSync] 读取配置文件失败 path=%s err=%v", configPath, err)
-		return
-	}
-	var raw map[string]interface{}
-	if json.Unmarshal(content, &raw) != nil {
-		log.Printf("[LineSync] 解析配置文件失败 path=%s", configPath)
-		return
-	}
-	if current, ok := raw["line_selection"].(string); ok && current == lineSelection {
-		return
-	}
-	raw["line_selection"] = lineSelection
-	outBytes, err := json.MarshalIndent(raw, "", "    ")
-	if err != nil {
-		log.Printf("[LineSync] 序列化配置失败 err=%v", err)
-		return
-	}
-	if err := os.WriteFile(configPath, outBytes, 0644); err != nil {
-		log.Printf("[LineSync] 写入配置文件失败 path=%s err=%v", configPath, err)
+	if err := writeGooutLineSelection(configPath, lineSelection); err != nil {
+		log.Printf("[LineSync] 同步 line_selection 失败 path=%s err=%v", configPath, err)
 	}
 }
 
@@ -178,8 +285,9 @@ func SetupDashboard(w fyne.Window) {
 			"未配置时启动会被拦截，不会尝试连接无效节点。")
 	}
 	initLogLines = append(initLogLines, "准备启动代理...")
-	logLines := appendBoundedLogLines(nil, initLogLines)
-	logLabel := widget.NewLabel(strings.Join(logLines, "\n"))
+	var logLines logRing
+	logLines.appendRaw(initLogLines)
+	logLabel := widget.NewLabel(logLines.joined())
 	logLabel.Wrapping = fyne.TextWrapWord
 
 	// 日志滚动区设置固定最小高度：保证日志框有足够展示空间，
@@ -197,24 +305,12 @@ func SetupDashboard(w fyne.Window) {
 		if !core.IsLogEnabled() {
 			return
 		}
-		var batch []string
-		for {
-			select {
-			case msg := <-logChan:
-				batch = append(batch, msg)
-				if len(batch) >= dashboardMaxLogLines*2 {
-					batch = batch[len(batch)-dashboardMaxLogLines:]
-				}
-			default:
-				goto DRAINED
-			}
-		}
-	DRAINED:
+		batch := drainLogChan(logChan)
 		logMu.Lock()
 		if len(batch) > 0 {
-			logLines = appendBoundedLogLines(logLines, batch)
+			logLines.appendRaw(batch)
 		}
-		nextText := strings.Join(logLines, "\n")
+		nextText := logLines.joined()
 		if !force && nextText == lastRenderedText {
 			logMu.Unlock()
 			return
@@ -239,16 +335,9 @@ func SetupDashboard(w fyne.Window) {
 	}
 
 	clearLogQueue := func() {
-		for {
-			select {
-			case <-logChan:
-			default:
-				goto DRAINED
-			}
-		}
-	DRAINED:
+		drainLogChan(logChan) // 丢弃全部缓冲日志，只保留下方的清空状态
 		logMu.Lock()
-		logLines = nil
+		logLines.reset()
 		lastRenderedText = ""
 		logMu.Unlock()
 
@@ -281,7 +370,9 @@ func SetupDashboard(w fyne.Window) {
 	}
 
 	v2rayMgr = core.GetManager(onLog)
-	vpnMgr := service.NewVPNServiceManager(cfg.TunIP, "10.0.0.1", onLog)
+	// VPN 日志不再单独传 onLog 回调：统一走标准 log → logWriter 管线，
+	// 经 core manager 的同一 onLog 闭包送达 UI（与上面一致）。
+	vpnMgr := service.NewVPNServiceManager(cfg.TunIP, "10.0.0.1")
 
 	statusLabel := widget.NewLabel("状态: 已停止")
 	var v2rayBtn *widget.Button
@@ -324,12 +415,10 @@ func SetupDashboard(w fyne.Window) {
 				configBtn.Enable()
 			}
 		}
-		// Android: VPN 未启动时禁用 v2ray 按钮（必须先启动 VPN）
-		if runtime.GOOS == "android" && !vpnRun {
-			log.Printf("[Dashboard] Android: VPN not running, disabling v2rayBtn")
+		// 平台策略：Android 上 VPN 未启动时禁用 v2ray 按钮（必须先启动 VPN）；其他平台保持可用。
+		if platform.v2rayDisabledWithoutVpn && !vpnRun {
 			v2rayBtn.Disable()
 		} else {
-			log.Printf("[Dashboard] Android: VPN running (or non-android), enabling v2rayBtn")
 			v2rayBtn.Enable()
 		}
 		statusLabel.Refresh()
@@ -418,11 +507,11 @@ func SetupDashboard(w fyne.Window) {
 
 			log.Printf("[Dashboard] VPN button clicked, vpnMgr.IsRunning()=%v", vpnMgr.IsRunning())
 			if !vpnMgr.IsRunning() {
-				// 非 Android 平台（macOS/Windows 系统代理）：系统代理指向本地 v2ray 端口，
+				// 平台策略：非 Android（macOS/Windows 系统代理）时，系统代理指向本地 v2ray 端口，
 				// 若 v2ray 核心未运行，开启系统代理会导致全部流量黑洞（代理端口无进程监听）。
 				// 因此强制要求先启动 V2Ray 核心，再启动 VPN。
-				if runtime.GOOS != "android" && !v2rayMgr.IsRunning() {
-					log.Printf("[Dashboard] VPN start blocked: V2Ray core not running on %s", runtime.GOOS)
+				if platform.coreFirstRequired && !v2rayMgr.IsRunning() {
+					log.Printf("[Dashboard] VPN start blocked: V2Ray core not running (system proxy requires a live core)")
 					fyne.Do(func() {
 						dialog.ShowError(fmt.Errorf("请先启动 V2Ray 核心，再启动 VPN（否则系统代理将指向未运行的代理端口，导致无法上网）"), w)
 					})
@@ -432,7 +521,7 @@ func SetupDashboard(w fyne.Window) {
 				// Android：启动前先查询系统 VPN 授权状态。
 				// - 已授权：直接 StartVPN（Java 侧建立 TUN 并回传 FD）。
 				// - 未授权：StartVPN 内部会拉起系统授权弹窗，用户授权后 Java 侧自动启动服务并回传 FD，无需再次点击。
-				if runtime.GOOS == "android" {
+				if platform.android {
 					if service.CheckVPNPermission() {
 						log.Printf("[Dashboard] Android VPN permission already granted, starting directly")
 					} else {
@@ -450,28 +539,10 @@ func SetupDashboard(w fyne.Window) {
 				}
 				_ = data.SaveConfig("config_save.json", cfg)
 
-				// Android：启动 VPN 前设置代理 APP 包名列表（白名单模式）
-				// 注意：必须始终调用 SetProxyApps（包括空列表），以清空 Java 侧可能残留的旧白名单。
-				// 如果只在 len > 0 时调用，用户取消勾选后 Java 侧仍保留旧值，导致白名单"卡住"。
-				//
-				// 白名单来源优先级：
-				// 1. 四栏界面（AppClassificationStore）持久化的白名单——用户分类勾选的最终结果；
-				// 2. 设置对话框中临时勾选的 cfg.ProxyApps。
-				// 若持久化白名单非空，优先使用它，保证分类界面的勾选状态在 VPN 启动时生效。
-				if runtime.GOOS == "android" {
-					proxyApps := cfg.ProxyApps
-					persistedJson, perr := service.GetProxyAppsJson()
-					if perr == nil && persistedJson != "" && persistedJson != "[]" {
-						var persisted []string
-						if jsonErr := json.Unmarshal([]byte(persistedJson), &persisted); jsonErr == nil && len(persisted) > 0 {
-							proxyApps = persisted
-							log.Printf("[Dashboard] Using persisted whitelist from AppClassificationStore (%d apps)", len(persisted))
-						}
-					}
-					if err := service.SetProxyApps(proxyApps); err != nil {
-						log.Printf("[Dashboard] SetProxyApps warning: %v", err)
-					}
-				}
+				// Android：启动 VPN 前同步代理 APP 白名单（单一事实来源 resolveProxyApps）：
+				// 持久化白名单优先、回退 cfg.ProxyApps，始终调用 SetProxyApps（含空列表）
+				// 清空 Java 侧可能残留的旧白名单；非 Android 为 no-op（按 APP 代理仅 Android 支持）。
+				resolveProxyApps(cfg)
 
 				socksAddr := fmt.Sprintf("127.0.0.1:%d", socksPort)
 				log.Printf("[Dashboard] Starting VPN manager with shared config=%s, SOCKS addr=%s", configPath, socksAddr)
@@ -495,8 +566,8 @@ func SetupDashboard(w fyne.Window) {
 				fyne.Do(func() {
 					statusLabel.SetText("状态: VPN 停止中...")
 				})
-				// Android: 关闭 VPN 前先强制关闭 v2ray，确保 v2ray 不会在 VPN 已停止后继续运行
-				if runtime.GOOS == "android" && v2rayMgr.IsRunning() {
+				// 平台策略：Android 关闭 VPN 前先强制关闭 v2ray，确保核心不会在 VPN 已停止后继续运行
+				if platform.stopCoreBeforeVpnStop && v2rayMgr.IsRunning() {
 					log.Printf("[Dashboard] Android: stopping V2Ray before VPN stop")
 					_ = v2rayMgr.Stop()
 					log.Printf("[Dashboard] V2Ray core stopped (forced before VPN stop).")
@@ -582,30 +653,9 @@ func SetupDashboard(w fyne.Window) {
 		configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
 		cfg.V2RayConfigPath = configPath
 
-		// 将 line_selection 写入 goout.json（v2ray 配置），而不是写入 Config 结构。
+		// line_selection 经唯一写入口同步到 goout.json（v2ray 配置），而不是写入 Config 结构。
 		// 任何一步失败都记录错误并在 UI 中提示用户，避免静默失败。
-		var switchErr error
-		content, err := os.ReadFile(configPath)
-		if err != nil {
-			log.Printf("[LineSwitch] 读取配置文件失败 path=%s err=%v", configPath, err)
-			switchErr = fmt.Errorf("读取配置文件失败: %w", err)
-		} else {
-			var raw map[string]interface{}
-			if json.Unmarshal(content, &raw) != nil {
-				log.Printf("[LineSwitch] 解析配置文件失败 path=%s", configPath)
-				switchErr = fmt.Errorf("解析配置文件失败: %s", configPath)
-			} else {
-				raw["line_selection"] = s
-				outBytes, mErr := json.MarshalIndent(raw, "", "    ")
-				if mErr != nil {
-					log.Printf("[LineSwitch] 序列化配置失败 err=%v", mErr)
-					switchErr = fmt.Errorf("序列化配置失败: %w", mErr)
-				} else if wErr := os.WriteFile(configPath, outBytes, 0644); wErr != nil {
-					log.Printf("[LineSwitch] 写入配置文件失败 path=%s err=%v", configPath, wErr)
-					switchErr = fmt.Errorf("写入配置文件失败: %w", wErr)
-				}
-			}
-		}
+		switchErr := writeGooutLineSelection(configPath, s)
 		if switchErr == nil {
 			if sErr := data.SaveConfig("config_save.json", cfg); sErr != nil {
 				log.Printf("[LineSwitch] 保存 config_save.json 失败 err=%v", sErr)

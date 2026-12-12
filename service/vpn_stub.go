@@ -9,6 +9,10 @@ import (
 	"github.com/gzjjjfree/goout/jni"
 )
 
+// platformState 是 VPNServiceManager 内嵌的平台专属状态（stub 构建：linux 及其他非
+// Windows/Android/darwin 平台）：无平台专属字段，TUN 模拟直接走 jni stub。
+type platformState struct{}
+
 // StartVPN initiates cross-platform TUN simulation/stub for non-Windows/non-Android OS.
 // Linux 分支明确为 stub：无真实 TUN fd 来源，StartTun2Socks 会返回 stub 错误。
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
