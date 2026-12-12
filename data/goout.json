@@ -60,11 +60,11 @@
             "settings": {
                 "vnext": [
                     {
-                        "address": "162.159.144.119",
+                        "address": "",
                         "port": 443,
                         "users": [
                             {
-                                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                "id": "",
                                 "encryption": "none"
                             }
                         ]

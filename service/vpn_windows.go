@@ -8,47 +8,30 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
-	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // windowsMajor 记录运行时检测到的 Windows 主版本号。
-// Windows 10/11 的主版本号均为 10；低于 10 表示旧版系统，
-// 其 WinINET 不支持 "socks=" 代理前缀语法（仅 Windows 10+ 支持）。
+// Windows 10/11 的主版本号均为 10（Win11 内部 build >= 22000）；
+// 取值 0 表示检测失败。WinINET 仅在 Windows 10+ 支持 "socks=" 代理前缀语法，
+// 因此检测失败会被误判为旧版系统而错误回退到裸 host:port 分支。
 var windowsMajor = detectWindowsVersion()
 
-// detectWindowsVersion 通过 ntdll.RtlGetVersion 获取准确的操作系统主版本号。
-// 不使用已废弃且受应用清单兼容 shim 影响的 kernel32.GetVersionExW，
-// 以便在 Windows 8.1 及更新版本上均返回真实主版本号。
+// detectWindowsVersion 通过 ntdll 的 RtlGetVersion 获取真实的操作系统主版本号，
+// 不使用受应用清单兼容 shim 影响、可能返回伪造版本号的 kernel32.GetVersionExW。
+// 实现委托给 golang.org/x/sys/windows：其 OsVersionInfoEx 与 Win32 真实定义一致
+// （DWORD×5 + CsdVersion[128]uint16 + WORD×3 + BYTE×2，共约 284 字节），
+// dwOSVersionInfoSize 由 x/sys 按真实 unsafe.Sizeof 设置，避免手写结构体尺寸错误。
 func detectWindowsVersion() uint32 {
-	ntdll, err := syscall.LoadLibrary("ntdll.dll")
-	if err != nil {
-		return 0
+	info := windows.RtlGetVersion()
+	if info.MajorVersion == 0 {
+		// 防御性回退：RtlGetNtVersionNumbers 不依赖 OSVERSIONINFOEX 结构布局，
+		// 避免版本探测异常时静默返回 0、把 Windows 10/11 误判为旧版系统。
+		major, _, _ := windows.RtlGetNtVersionNumbers()
+		return major
 	}
-	defer syscall.FreeLibrary(ntdll)
-
-	rtlGetVersion, err := syscall.GetProcAddress(ntdll, "RtlGetVersion")
-	if err != nil {
-		return 0
-	}
-
-	// OSVERSIONINFOEXW: dwMajorVersion(4) dwMinorVersion(8) dwBuildNumber(12)
-	var info struct {
-		dwLength       uint32
-		dwMajorVersion uint32
-		dwMinorVersion uint32
-		dwBuildNumber  uint32
-		dwPlatformId   uint32
-		cszServicePack [152]uint16 // wServicePackMajor/Minor + cszSpString(W)
-	}
-	info.dwLength = uint32(unsafe.Sizeof(info))
-
-	const statusSuccess = 0
-	rc, _, _ := syscall.Syscall(uintptr(rtlGetVersion), 1,
-		uintptr(unsafe.Pointer(&info)), 0, 0)
-	if rc != statusSuccess {
-		return 0
-	}
-	return info.dwMajorVersion
+	return info.MajorVersion
 }
 
 // isWindows10OrLater 报告运行时是否检测到 Windows 10 或更高版本。
@@ -127,7 +110,7 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 			fmt.Sprintf("%d", windowsMajor) + "). " +
 			"The 'socks=' proxy scheme is not supported before Windows 10 and would be silently ignored. " +
 			"Falling back to a plain host:port system proxy; SOCKS routing may not take effect."
-		v.emitLog(warning)
+		v.emitLog("%s", warning)
 		proxyServerValue = socksAddr
 	}
 

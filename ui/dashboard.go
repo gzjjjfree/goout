@@ -152,18 +152,33 @@ func SetupDashboard(w fyne.Window) {
 			}
 		}
 	}
-	if _, _, _, cfgErr := resolveSharedV2RayConfig(cfg); cfgErr != nil {
+	// configNotReady 标记当前配置尚未填写有效的代理节点凭据（首次安装/空模板）。
+	var configNotReady bool
+	if _, configBytes, _, cfgErr := resolveSharedV2RayConfig(cfg); cfgErr != nil {
 		// 初始化阶段配置解析失败不阻断启动（用户点"启动"时仍会再次校验并报错），
 		// 但必须记录日志，避免配置损坏时用户毫无感知。
 		log.Printf("[Dashboard] resolveSharedV2RayConfig warning: %v", cfgErr)
+	} else if validateErr := core.ValidateProxyConfig(configBytes); validateErr != nil {
+		// 首次启动/空模板：内置默认配置的地址与 UUID 为空，属于"未配置节点"。
+		// 在日志区给出清晰引导，避免用户直接点启动后连接无效节点或看到晦涩错误。
+		log.Printf("[Dashboard] proxy config not ready: %v", validateErr)
+		configNotReady = true
 	}
 	syncLineSelectionToConfig(cfg)
 
 	var logMu sync.Mutex
-	logLines := appendBoundedLogLines(nil, []string{
+	initLogLines := []string{
 		"GoOut 初始化成功 (内存 V2Ray 核心)。",
-		"准备启动代理...",
-	})
+	}
+	if configNotReady {
+		initLogLines = append(initLogLines,
+			"⚠ 检测到代理节点未配置：内置模板的服务器地址与 UUID 为空。",
+			"请先在「设置 → 配置」中手动填写 VLESS 节点的 Address / Port / ID（UUID），",
+			"或导入你自己的订阅/配置文件到 goout.json，然后再启动 V2Ray 核心。",
+			"未配置时启动会被拦截，不会尝试连接无效节点。")
+	}
+	initLogLines = append(initLogLines, "准备启动代理...")
+	logLines := appendBoundedLogLines(nil, initLogLines)
 	logLabel := widget.NewLabel(strings.Join(logLines, "\n"))
 	logLabel.Wrapping = fyne.TextWrapWord
 
@@ -347,6 +362,15 @@ func SetupDashboard(w fyne.Window) {
 				if err != nil {
 					fyne.Do(func() {
 						dialog.ShowError(err, w)
+					})
+					return
+				}
+				// 启动前校验代理凭据：空模板/未填写节点时拦截启动，
+				// 引导用户先配置，避免核心连向无效节点或因空值出错。
+				if validateErr := core.ValidateProxyConfig(configBytes); validateErr != nil {
+					log.Printf("[Dashboard] V2Ray start blocked: %v", validateErr)
+					fyne.Do(func() {
+						dialog.ShowError(validateErr, w)
 					})
 					return
 				}

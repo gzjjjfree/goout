@@ -2,12 +2,22 @@
 package core
 
 import (
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gzjjjfree/goout/data"
 	v2log "github.com/gzjjjfree/v5-result/common/log"
 )
+
+// defaultConfigWithPlaceholderID 返回内嵌默认模板并把空 UUID 替换为格式合法的
+// 占位 UUID。默认模板刻意不含真实凭据（S1 安全修复），而 v5-result 核心在
+// Build 阶段会校验 VLESS UUID 格式，因此测试需要一个占位值来验证核心启动
+// 机制本身；占位 UUID 不会被用于任何真实连接。
+func defaultConfigWithPlaceholderID() []byte {
+	b := data.GetDefaultConfigBytes()
+	return []byte(strings.Replace(string(b), `"id": ""`, `"id": "11112222-3333-4444-5555-666677778899"`, 1))
+}
 
 func TestV2rayManagerLifecycle(t *testing.T) {
 	logCalled := false
@@ -45,7 +55,7 @@ func TestV2rayManagerLifecycle(t *testing.T) {
 }
 
 func TestV2rayManagerWithDefaultConfigAndGeosite(t *testing.T) {
-	configBytes := data.GetDefaultConfigBytes()
+	configBytes := defaultConfigWithPlaceholderID()
 
 	mgr := GetManager(func(msg string) {
 		t.Logf("[V2Ray Log] %s", msg)
@@ -159,7 +169,7 @@ func TestV2rayManager_ConcurrentCheckConfig(t *testing.T) {
 	}()
 
 	invalidConfig := []byte(`{invalid json}`)
-	validConfig := data.GetDefaultConfigBytes()
+	validConfig := defaultConfigWithPlaceholderID()
 
 	var wg sync.WaitGroup
 	const goroutines = 4

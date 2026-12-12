@@ -1063,6 +1063,23 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 			}()
 
 			mgr := core.GetManager(nil)
+			// 节点未填写完整（空模板/缺少 UUID）时拦截核心检查：
+			// 避免向用户展示晦涩的 "invalid UUID" 底层错误，改为清晰引导。
+			if validateErr := core.ValidateProxyConfig(cfgBytes); validateErr != nil {
+				log.Printf("[Settings] CheckConfig skipped, proxy not configured: %v", validateErr)
+				restoreUI()
+				fyne.Do(func() {
+					if win == nil {
+						return
+					}
+					showConfigCheckResultDialog(
+						win,
+						fmt.Sprintf("配置已保存，但节点信息不完整，跳过核心检查。\n%v\n请在「出站设置」中填写 Address / ID（UUID），或导入订阅配置后再次保存。", validateErr),
+						string(cfgBytes),
+					)
+				})
+				return
+			}
 			if checkErr := mgr.CheckConfig(cfgBytes); checkErr != nil {
 				log.Printf("[Settings] V2Ray CheckConfig failed: %v", checkErr)
 				restoreUI()
@@ -1101,7 +1118,7 @@ func showSettingsDialog(w fyne.Window, cfg *data.Config, vpnMgr *service.VPNServ
 	})
 
 	restoreDefaultBtn := SecondaryButton("恢复默认", func() {
-		dialog.ShowConfirm("确认", "确定要恢复默认设置吗？这将重载原始的 goout.json 配置。", func(ok bool) {
+		dialog.ShowConfirm("确认", "确定要恢复默认设置吗？这将重载内置的空模板配置（服务器地址与 UUID 为空），你需要重新填写 VLESS 节点信息或导入订阅后才能启动。", func(ok bool) {
 			if !ok {
 				return
 			}

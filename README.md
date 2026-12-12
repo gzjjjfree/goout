@@ -69,9 +69,10 @@ Android 平台需要 `GoOutVpnService` 声明在 APK 的 `AndroidManifest.xml` �
 
 ## 配置
 
-- 默认配置内嵌于 [`data/goout.json`](data/goout.json)，运行时可通过 UI 修改并保存；用户配置持久化到 `config_save.json`。
+- 默认配置内嵌于 [`data/goout.json`](data/goout.json)，**该模板不含任何真实凭据**：VLESS 出站的 `address` 与 UUID（`users[0].id`）均为空占位。首次使用时请在「设置 → 配置」中手动填写你自己节点的 Address / Port / ID（UUID），或将你的订阅/配置文件写入 `goout.json`；未配置时启动 V2Ray 核心会被拦截并给出引导提示，不会连接无效节点。运行时可通过 UI 修改并保存；用户偏好持久化到 `config_save.json`。
 - 日志输出由「静默运行」开关控制（持久化于 `config_save.json`），而非配置中的 `log.loglevel`。
-- 线路选择（`line_selection`）写入 `goout.json`，决定使用 `result.json`（移动线路）还是 `cu/result.json`（联通线路）。
+- 线路选择（`line_selection`）写入 `goout.json`，决定使用 `result.json`（移动线路）还是 `cu/result.json`（联通线路）。这两个文件只是公开的 CDN/优选 IP 池（仅含 `address` 字段），**不包含 UUID、密码等任何凭据**；核心解析时会把 tag 以 `cdn-` 开头的出站模板地址替换为该 IP 池中的地址。
+- ⚠️ 请勿将真实服务器凭据（UUID、password 等）写入 `data/goout.json` 或提交到仓库——该文件会被 `//go:embed` 打进二进制并随 Release 分发，任何拿到源码或 APK 的人都可提取其中的凭据。用户凭据应只保存在本机运行目录的 `goout.json`（已被 `.gitignore` 忽略）中。
 
 ## CI
 
