@@ -653,7 +653,7 @@ type spacerRenderer struct {
 }
 
 func (r *spacerRenderer) Objects() []fyne.CanvasObject { return nil }
-func (r *spacerRenderer) MinSize() fyne.Size            { return r.size }
-func (r *spacerRenderer) Layout(fyne.Size)              {}
-func (r *spacerRenderer) Refresh()                      {}
-func (r *spacerRenderer) Destroy()                      {}
+func (r *spacerRenderer) MinSize() fyne.Size           { return r.size }
+func (r *spacerRenderer) Layout(fyne.Size)             {}
+func (r *spacerRenderer) Refresh()                     {}
+func (r *spacerRenderer) Destroy()                     {}

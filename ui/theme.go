@@ -18,9 +18,9 @@ var (
 
 // ---- 亮色主题令牌 ----
 var (
-	ColorPageBG  = Gray100                    // 页面背景
-	ColorSurface = color.RGBA{0xFF, 0xFF, 0xFF, 0xFF} // 卡片面
-	ColorSurfaceHover = Gray50                // 卡片悬停
+	ColorPageBG       = Gray100                            // 页面背景
+	ColorSurface      = color.RGBA{0xFF, 0xFF, 0xFF, 0xFF} // 卡片面
+	ColorSurfaceHover = Gray50                             // 卡片悬停
 
 	// 主色与语义色（均通过 WCAG AA：白字对比度 ≥ 4.5）
 	ColorPrimary       = color.RGBA{0x19, 0x76, 0xD2, 0xFF} // 主色 4.5:1 ✓
@@ -29,13 +29,13 @@ var (
 	ColorWarning       = color.RGBA{0xB2, 0x6A, 0x00, 0xFF} // 警告/否定
 	ColorDanger        = color.RGBA{0xC6, 0x28, 0x28, 0xFF} // 危险/停止
 	ColorActionProxy   = color.RGBA{0x7B, 0x4F, 0xC0, 0xFF} // 次级动作（紫，加深保证 AA）
-	ColorActionNeutral = Gray700                    // 中性/移回
+	ColorActionNeutral = Gray700                            // 中性/移回
 
 	// 文字灰阶（亮色）：主文字对背景对比度 > 12:1
 	ColorTextPrimary   = color.RGBA{0x21, 0x21, 0x21, 0xFF}
 	ColorTextSecondary = color.RGBA{0x5F, 0x5F, 0x5F, 0xFF} // AA ✓（替代 #666/#888 混用）
-	ColorTextHint      = Gray700                    // 提示文字
-	ColorTextWeak      = Gray500                    // 弱文字（AA 下限，弃用 #999/#BBB）
+	ColorTextHint      = Gray700                            // 提示文字
+	ColorTextWeak      = Gray500                            // 弱文字（AA 下限，弃用 #999/#BBB）
 	ColorTextDisabled  = color.RGBA{0x9E, 0x9E, 0x9E, 0xFF}
 
 	// 边框/标签底
@@ -73,50 +73,50 @@ var (
 	DarkTextWeak      = color.RGBA{0x8A, 0x8A, 0x8A, 0xFF}
 	DarkTextDisabled  = color.RGBA{0x6E, 0x6E, 0x6E, 0xFF}
 
-	DarkBorder     = color.RGBA{0x3A, 0x3A, 0x3A, 0xFF}
-	DarkTagBG      = color.RGBA{0x2C, 0x2C, 0x2C, 0xFF}
-	DarkBtnIdleBG  = color.RGBA{0x2C, 0x2C, 0x2C, 0xFF}
+	DarkBorder    = color.RGBA{0x3A, 0x3A, 0x3A, 0xFF}
+	DarkTagBG     = color.RGBA{0x2C, 0x2C, 0x2C, 0xFF}
+	DarkBtnIdleBG = color.RGBA{0x2C, 0x2C, 0x2C, 0xFF}
 )
 
 // ---- 间距令牌（8pt 节奏，Fyne 以 px 计）----
 const (
-	SpaceXS   = 4  // 极小：徽标与文字间
-	SpaceSM   = 8  // 标准控件间距（8pt 基准）
-	SpaceMD   = 12 // 栏内边距
-	SpaceLG   = 16 // 页面水平边距
-	SpaceXL   = 24 // 区块间大间距
-	SpacePageH = SpaceLG
+	SpaceXS       = 4  // 极小：徽标与文字间
+	SpaceSM       = 8  // 标准控件间距（8pt 基准）
+	SpaceMD       = 12 // 栏内边距
+	SpaceLG       = 16 // 页面水平边距
+	SpaceXL       = 24 // 区块间大间距
+	SpacePageH    = SpaceLG
 	SpaceSectionH = SpaceMD
-	SpaceGap     = SpaceSM
-	SpaceGapSm   = SpaceXS
-	SpaceRowV    = 10 // 列表行垂直 padding（保留原生比例）
-	SpaceHintV   = SpaceXS
+	SpaceGap      = SpaceSM
+	SpaceGapSm    = SpaceXS
+	SpaceRowV     = 10 // 列表行垂直 padding（保留原生比例）
+	SpaceHintV    = SpaceXS
 )
 
 // ---- 圆角令牌 ----
 const (
-	RadiusCard    = 12 // 卡片容器
-	RadiusButton  = 18 // 主操作按钮（胶囊倾向）
-	RadiusPill    = 20 // 输入框/搜索框
-	RadiusBadge   = 8  // 计数徽标
-	RadiusTag     = 4  // 小标签
-	IndicatorH    = 2  // Tab 指示条高度
+	RadiusCard   = 12 // 卡片容器
+	RadiusButton = 18 // 主操作按钮（胶囊倾向）
+	RadiusPill   = 20 // 输入框/搜索框
+	RadiusBadge  = 8  // 计数徽标
+	RadiusTag    = 4  // 小标签
+	IndicatorH   = 2  // Tab 指示条高度
 )
 
 // ---- 字号阶梯（行高比例约 1.4，Fyne TextSize 为 px）----
 const (
-	TextTitle     = 20 // 页面标题
-	TextBody      = 15 // 正文/列表主文本
-	TextTab       = 14 // Tab/按钮文字
-	TextAux       = 13 // 辅助信息
-	TextCaption   = 12 // 说明/提示
-	TextBadge     = 10 // 徽标
+	TextTitle   = 20 // 页面标题
+	TextBody    = 15 // 正文/列表主文本
+	TextTab     = 14 // Tab/按钮文字
+	TextAux     = 13 // 辅助信息
+	TextCaption = 12 // 说明/提示
+	TextBadge   = 10 // 徽标
 )
 
 // ---- 控件尺寸 ----
 const (
-	BtnHeightMain  = 40
-	BtnHeightSmall = 36
-	SideBtnWidth   = 88
+	BtnHeightMain    = 40
+	BtnHeightSmall   = 36
+	SideBtnWidth     = 88
 	NarrowBreakpoint = 360
 )
