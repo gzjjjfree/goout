@@ -113,7 +113,7 @@ func TestSerializeRoundTripFidelity(t *testing.T) {
 	cfg.Outbounds[0].mux().Enabled = false
 	out2, _ := cfg.Serialize(raw)
 	var m2 map[string]interface{}
-	json.Unmarshal(out2, &m2)
+	_ = json.Unmarshal(out2, &m2)
 	ob2 := m2["outbounds"].([]interface{})[0].(map[string]interface{})
 	sc := ob2["settings"].(map[string]interface{})["vnext"].([]interface{})[0].(map[string]interface{})
 	if sc["address"] != "edited.example.com" {

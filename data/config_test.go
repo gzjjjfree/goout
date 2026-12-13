@@ -13,7 +13,9 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+	}()
 
 	configPath := filepath.Join(tmpDir, "config.json")
 
@@ -47,7 +49,9 @@ func TestWriteFileIfContentChanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+	}()
 
 	p := filepath.Join(tmpDir, "asset.dat")
 	content := []byte("geosite-like payload v1")

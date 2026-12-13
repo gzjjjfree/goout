@@ -185,7 +185,7 @@ func CloseLog() {
 		// 先 Sync 确保缓冲区内容刷盘，再 Close 释放文件句柄。
 		// 幂等设计：重复调用不会 panic（Close 已关闭的文件返回错误但被忽略）。
 		_ = globalLogFile.Sync()
-		globalLogFile.Close()
+		_ = globalLogFile.Close()
 		globalLogFile = nil
 	}
 }
