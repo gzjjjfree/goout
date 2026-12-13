@@ -189,8 +189,8 @@ public class GoOutVpnService extends VpnService {
      * JSON 规范禁止裸控制字符（U+0000..U+001F）出现在字符串中，必须转义：
      * - "\ → \"，\ → \\；
      * - \n/\r/\t/\b/\f 用标准短别名；
-     * - 其余控制字符（如 U+0000、U+001B 等）输出 \uXXXX。
-     * 非 ASCII 可打印字符保持原样（JSON 允许原始 UTF-8，无需 \u 转义）。
+     * - 其余控制字符输出 \\uXXXX。
+     * 非 ASCII 可打印字符保持原样。
      */
     private static String escapeJson(String s) {
         if (s == null) return "";
