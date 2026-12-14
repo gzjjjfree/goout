@@ -374,6 +374,23 @@ func SetupDashboard(w fyne.Window) {
 	// 经 core manager 的同一 onLog 闭包送达 UI（与上面一致）。
 	vpnMgr := service.NewVPNServiceManager(cfg.TunIP, "10.0.0.1")
 
+	// Android：系统重建隧道后的无缝恢复——宿主重拉 v2ray 核心（与手动启动同源的
+	// 配置解析与凭据校验），Go 侧在收到 START_STICKY 重投的新 TUN fd 时自动接管
+	// （service.readoptTunnel）。回调运行于后台 goroutine，不阻塞 JNI 线程。
+	if platform.android {
+		vpnMgr.SetOnReadoptCore(func() error {
+			configPath, configBytes, _, err := resolveSharedV2RayConfig(cfg)
+			if err != nil {
+				return fmt.Errorf("重建隧道重拉核心失败（配置解析）：%w", err)
+			}
+			if validateErr := core.ValidateProxyConfig(configBytes); validateErr != nil {
+				return fmt.Errorf("重建隧道重拉核心被拦截（节点未配置）：%w", validateErr)
+			}
+			log.Printf("[Dashboard] Re-adopt resurrected VPN: restarting V2Ray core from %s", configPath)
+			return v2rayMgr.Start(configBytes)
+		})
+	}
+
 	statusLabel := widget.NewLabel("状态: 已停止")
 	var v2rayBtn *widget.Button
 	var vpnBtn *widget.Button
@@ -428,7 +445,17 @@ func SetupDashboard(w fyne.Window) {
 
 	// 状态变化回调：在 VPN 状态变化时通过 fyne.Do 刷新 UI 按钮状态。
 	// 回调在后台 goroutine 中被调用，必须通过 fyne.Do 包装 UI 更新。
+	// Android 不变式：VPN 已停止时核心不得继续运行。系统回收 Service、撤销授权、
+	// tun2socks 启动失败等外部终止路径只复位 VPN 状态而不停核心，过去会形成
+	// "v2ray 运行中 | VPN 已停止"的状态分裂（核心空转、SOCKS 端口空占）。
+	// 在此统一执行：先停核心再刷新 UI，保证标签显示真实终态。回调运行于后台
+	// goroutine（notifyStateChange 异步派发），Stop 阻塞不触碰 UI 线程；Stop 幂等，
+	// 与 vpnBtn 手动停止路径的强制停核心重复调用无副作用。
 	vpnMgr.SetOnStateChange(func() {
+		if platform.stopCoreBeforeVpnStop && !vpnMgr.IsRunning() && v2rayMgr.IsRunning() {
+			log.Printf("[Dashboard] VPN stopped externally while core running; stopping V2Ray core to keep state consistent")
+			_ = v2rayMgr.Stop()
+		}
 		fyne.Do(func() {
 			updateStatus()
 		})

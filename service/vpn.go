@@ -154,6 +154,12 @@ type VPNServiceManager struct {
 	// onStateChange 在 active/starting 状态变化时被调用，用于通知 UI 刷新按钮状态。
 	// 调用方应在回调内部通过 fyne.Do 包装 UI 更新，避免在后台 goroutine 中直接操作 UI。
 	onStateChange func()
+
+	// onReadoptCore 在 Android 系统杀死并重建 VpnService（START_STICKY 重投）后、
+	// Go 侧自动接管新 TUN fd 时调用：宿主用此回调重拉 v2ray 核心，使隧道恢复后代理
+	// 立即可用（tun2socks 拨号的 SOCKS 端口必须有存活监听）。返回错误表示核心无法
+	// 启动，Go 侧放弃接管（不启动引擎），保持"已停止"一致终态。未注册时跳过重拉。
+	onReadoptCore func() error
 }
 
 // SetOnStateChange 设置状态变化回调。回调在状态变化后被调用，
@@ -162,6 +168,14 @@ func (v *VPNServiceManager) SetOnStateChange(fn func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onStateChange = fn
+}
+
+// SetOnReadoptCore 设置系统重建隧道后的核心重拉回调（仅 Android 接管路径使用）。
+// 回调运行于后台 goroutine，可安全执行耗时的配置解析与核心启动。
+func (v *VPNServiceManager) SetOnReadoptCore(fn func() error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onReadoptCore = fn
 }
 
 // notifyStateChange 在状态变化后调用 onStateChange 回调（若存在）。

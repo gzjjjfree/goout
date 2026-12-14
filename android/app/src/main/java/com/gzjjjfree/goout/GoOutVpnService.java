@@ -468,9 +468,13 @@ public class GoOutVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         // 先提升前台再 establish()：保证息屏后进程不被省电策略杀掉。
-        // START_STICKY 重投（intent=null）同样走此路径，重新前台化并重建 VPN。
         promoteToForeground();
         startVpn();
+        // START_STICKY：系统杀死 Service 后自动重投（intent=null），重新前台化并重建 VPN。
+        // Go 侧对"无进行中会话却收到新 fd"会自动接管重建的隧道并重拉 v2ray 核心
+        // （updateAndroidFD → readoptTunnel + onReadoptCore），避免图标在而代理断的僵尸态；
+        // 仅当整个进程被杀（Go 宿主/回调尚不存在）时无法接管，此时用户重新打开应用后
+        // 手动启动即可恢复。
         return START_STICKY;
     }
 

@@ -466,6 +466,13 @@ var (
 	androidFD int = -1
 	activeVPN *VPNServiceManager
 	fdReadyCh chan int
+
+	// lastAdoptSession 记录最近一次成功建立隧道的 manager（仅 android 构建使用，
+	// 由 androidMu 保护）。updateAndroidFD 收到 fd 时若无进行中会话（activeVPN==nil）
+	// 但此引用存在，判定为系统杀死 Service 后 START_STICKY 重投重建了隧道：自动接管
+	// 新 fd 并重拉核心，避免"图标在、代理死"的僵尸态。仅 StopVPN 主动停止时清除，
+	// notifyServiceDestroyed 不清除（重建接管依赖它）。非 Android 构建无此语义。
+	lastAdoptSession *VPNServiceManager
 )
 
 func resetFDReadyChannel() {
@@ -814,6 +821,7 @@ func updateAndroidFD(fd int) {
 	androidFD = fd
 	v := activeVPN
 	ch := fdReadyCh
+	adoptTarget := lastAdoptSession
 	androidMu.Unlock()
 
 	if ch != nil {
@@ -824,6 +832,13 @@ func updateAndroidFD(fd int) {
 	}
 
 	if v == nil {
+		if adoptTarget != nil {
+			// 无进行中会话但存在上次成功会话：系统重建了隧道（START_STICKY 重投），
+			// 自动接管新 fd 并重拉核心，避免"图标在、代理死"的僵尸态。
+			emitLog("[Android-VPN] updateAndroidFD(fd=%d): no pending session, re-adopting resurrected tunnel", fd)
+			readoptTunnel(adoptTarget, fd)
+			return
+		}
 		emitLog("[Android-VPN] updateAndroidFD(fd=%d): no active VPN manager, ignoring", fd)
 		return
 	}
@@ -878,6 +893,10 @@ func updateAndroidFD(fd int) {
 			v.active = true
 			v.notifyStateChange()
 			v.mu.Unlock()
+			// 记录为可接管会话：后续系统重建隧道时可凭此自动恢复（readoptTunnel）。
+			androidMu.Lock()
+			lastAdoptSession = v
+			androidMu.Unlock()
 		}
 		emitLog("[Android-VPN] tun2socks running on real FD=%d", fd)
 		v.reportTunDone(nil)
@@ -897,6 +916,88 @@ func (v *VPNServiceManager) reportTunDone(err error) {
 	case ch <- err:
 	default:
 	}
+}
+
+// readoptTunnel 自动接管系统重建（START_STICKY 重投）产生的新 TUN fd：
+// 先经宿主回调（onReadoptCore）重拉 v2ray 核心——tun2socks 拨号的 SOCKS 端口必须有
+// 存活监听，否则隧道恢复后代理仍是死的；再串行停止旧引擎并启动新引擎。
+// 任一步失败都放弃接管并复位 starting/active，保持"已停止"一致终态；成功后记录会话
+// （lastAdoptSession）供后续重建复用。
+//
+// 接管窗口内占用 v.starting：并发 StartVPN 会拿到 ErrVPNStarting（UI 仅记日志），
+// 避免用户手动重启与自动恢复交叠出双会话/双引擎。回调运行于后台 goroutine，
+// 耗时的配置解析与核心启动不阻塞 JNI 线程。
+func readoptTunnel(v *VPNServiceManager, fd int) {
+	emitLog("[Android-VPN] readopt: restarting V2Ray core then tun2socks engine on fd=%d", fd)
+
+	gen := v.bumpGeneration()
+
+	v.mu.Lock()
+	if v.active || v.starting {
+		v.mu.Unlock()
+		emitLog("[Android-VPN] readopt skipped: session already active/starting")
+		return
+	}
+	v.starting = true
+	readopt := v.onReadoptCore
+	socksToUse := v.socksAddr
+	tunIP, gateway := v.tunIP, v.gateway
+	v.mu.Unlock()
+	if socksToUse == "" {
+		socksToUse = "127.0.0.1:10909"
+	}
+
+	// 放弃接管：复位 starting（会话从未提交运行态），通知 UI 保持/回到"已停止"。
+	failAdopt := func(err error) {
+		emitLog("[Android-VPN] readopt failed: %v", err)
+		v.mu.Lock()
+		if v.starting && v.generation == gen {
+			v.starting = false
+			v.notifyStateChange()
+		}
+		v.mu.Unlock()
+	}
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				failAdopt(fmt.Errorf("readopt panicked: %v", r))
+			}
+		}()
+
+		if readopt != nil {
+			if err := readopt(); err != nil {
+				failAdopt(err)
+				return
+			}
+		} else {
+			emitLog("[Android-VPN] readopt: no core-restart hook registered; engine may lack a live SOCKS listener")
+		}
+
+		jni.StopTun2Socks()
+		if jni.IsEngineRunning() {
+			emitLog("[Android-VPN] WARNING: tun2socks engine still running after StopTun2Socks; attempting force stop")
+			jni.StopTun2Socks()
+			if jni.IsEngineRunning() {
+				failAdopt(fmt.Errorf("tun2socks engine failed to stop; aborting readopt on fd=%d", fd))
+				return
+			}
+		}
+
+		if err := jni.StartTun2Socks(fd, tunIP, gateway, socksToUse); err != nil {
+			failAdopt(fmt.Errorf("tun2socks start failed during readopt: %w", err))
+			return
+		}
+
+		v.mu.Lock()
+		if v.starting && v.generation == gen {
+			v.active = true
+			v.starting = false
+			v.notifyStateChange()
+		}
+		v.mu.Unlock()
+		emitLog("[Android-VPN] readopt SUCCESS: fd=%d active=true, core restarted", fd)
+	}()
 }
 
 // notifyServiceDestroyed 由 Java GoOutVpnService 在 onDestroy / onTaskRemoved
@@ -980,6 +1081,8 @@ func (v *VPNServiceManager) StopVPN() error {
 		if activeVPN == v {
 			activeVPN = nil
 		}
+		// 用户主动停止：清除可接管会话，防止后续杂散 fd 被误判为系统重建而自动恢复。
+		lastAdoptSession = nil
 	}
 	androidMu.Unlock()
 
