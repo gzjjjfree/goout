@@ -34,6 +34,9 @@ public class GoOutVpnService extends VpnService {
     private static final int FGS_NOTIFICATION_ID = 0x6E01;
 
     private ParcelFileDescriptor mInterface;
+    // establish() 后保存的隧道 fd：隧道存活期间重复收到启动请求时，
+    // 用该 fd 重新交付给 Go 侧（见 startVpn），避免双端状态失配。closeInterface 时复位。
+    private int mFd = -1;
     private static volatile GoOutVpnService sInstance;
     // 前台提升幂等标记：同一实例生命周期内只提升一次，防止重复 startForeground。
     private boolean mForegroundPromoted = false;
@@ -480,7 +483,18 @@ public class GoOutVpnService extends VpnService {
 
     private void startVpn() {
         if (mInterface != null) {
-            Log.i(TAG, "startVpn: interface already established");
+            // 隧道已存在（系统 START_STICKY 重建、或任务移除后服务存活）：不重复 establish，
+            // 而是把现有 fd 重新交付 Go 侧，让等待中的会话接管这条活隧道。否则 Java 认为
+            // 已建立而 Go 收不到 fd，StartVPN 只能超时失败——应用被自动关闭后再打开时
+            // "VPN 看似在、v2ray 无法启动"的失配即源于此。
+            Log.i(TAG, "startVpn: interface already established, redelivering fd=" + mFd);
+            if (mFd >= 0) {
+                try {
+                    nativeStartVPNWithFD(mFd);
+                } catch (Throwable t) {
+                    Log.e(TAG, "startVpn: redeliver existing fd failed", t);
+                }
+            }
             return;
         }
         try {
@@ -520,6 +534,7 @@ public class GoOutVpnService extends VpnService {
                 return;
             }
             int fd = mInterface.detachFd();
+            mFd = fd;
             Log.i(TAG, "startVpn: VPN interface established, detached FD=" + fd);
             try {
                 nativeStartVPNWithFD(fd);
@@ -546,6 +561,7 @@ public class GoOutVpnService extends VpnService {
                 Log.e(TAG, "closeInterface: error closing", e);
             }
             mInterface = null;
+            mFd = -1;
         }
     }
 
