@@ -1148,3 +1148,24 @@ func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnVpnPermissionDenied(env ui
 		}
 	}
 }
+
+// JNI 桥接: Java VpnService 前台提升失败（不再静默降级）时通知 Go 侧记录 UI 可见告警。
+// 前台身份缺失意味着息屏后服务可能因电池优化/ROM 限制被杀，需引导用户加白名单与自启动。
+//
+//export Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnForegroundPromoteFailed
+func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnForegroundPromoteFailed(env uintptr, thiz uintptr) {
+	emitLog("[Android-VPN] WARNING: foreground promotion failed; service runs non-foreground and may be killed after screen off (battery optimization / ROM restriction). Request battery exemption and OEM autostart.")
+}
+
+// JNI 桥接: Java NetworkCallback 感知默认网络变化（Wi-Fi↔蜂窝切换），写入 UI 可见日志。
+// 隧道死亡由 Java 看门狗主动 notifyServiceDestroyed 收敛；此处仅做状态可观测性，
+// 不强制重拉核心（v2ray 内部对上游连接自带重连，盲目重启反而中断正常会话）。
+//
+//export Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnNetworkChanged
+func Java_com_gzjjjfree_goout_GoOutVpnService_nativeOnNetworkChanged(env uintptr, thiz uintptr, available int) {
+	if available != 0 {
+		emitLog("[Android-Net] default network available (uplink restored)")
+	} else {
+		emitLog("[Android-Net] default network lost; if tunnel dies, watchdog will sync cleanup")
+	}
+}

@@ -7,8 +7,11 @@ import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import java.io.IOException;
@@ -50,6 +53,33 @@ public class GoOutVpnService extends VpnService {
     // 在 establish() 时固定），需用户停止并重启 VPN 后生效（见设计文档 §5.2）。
     // volatile 保证 JNI 调用（非主线程）与主线程之间的可见性。
     private static volatile List<String> proxyApps = new ArrayList<>();
+
+    // 看门狗：隧道存活轮询（5s）。Java 侧是隧道事实来源，检测到死亡即主动通知 Go 侧
+    // 同步清理（notifyServiceDestroyed），消除"应用显示已启动但系统无图标/代理黑洞"的
+    // 窗口期——Go 侧 active 状态由此跟随系统真实状态收敛。
+    private static final long WATCHDOG_INTERVAL_MS = 5000;
+    private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
+    private final Runnable watchdogTask = new Runnable() {
+        @Override
+        public void run() {
+            if (mInterface != null) {
+                if (!isTunnelAlive()) {
+                    Log.w(TAG, "watchdog: tunnel died without callback, syncing cleanup to Go side");
+                    notifyServiceDestroyed();
+                    demoteFromForeground();
+                    closeInterface();
+                    unregisterNetworkCallback();
+                    stopSelf();
+                    return;
+                }
+            }
+            watchdogHandler.postDelayed(this, WATCHDOG_INTERVAL_MS);
+        }
+    };
+
+    // 默认网络监听：Wi-Fi↔蜂窝切换可观测性（onAvailable/onLost → Go 侧日志）。
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     static {
         try {
@@ -253,6 +283,11 @@ public class GoOutVpnService extends VpnService {
         }
 
         Context appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+
+        // 电池优化豁免：国产 ROM 息屏杀进程的头号原因。每进程仅请求一次（SharedPreferences
+        // 持久化），非阻塞——用户拒绝不影响 VPN 建立；前台服务 + 看门狗仍提供基础保活。
+        requestBatteryExemptionOnce(appContext);
+
         Intent prepareIntent;
         try {
             prepareIntent = VpnService.prepare(appContext);
@@ -332,6 +367,7 @@ public class GoOutVpnService extends VpnService {
         super.onCreate();
         sInstance = this;
         Log.i(TAG, "onCreate: GoOutVpnService created");
+        registerNetworkCallback();
     }
 
     /**
@@ -341,9 +377,17 @@ public class GoOutVpnService extends VpnService {
      */
     @Override
     public void onTaskRemoved(android.content.Intent rootIntent) {
-        Log.i(TAG, "onTaskRemoved: notifying Go side to sync cleanup");
+        // 与 onDestroy 对齐的完整清理：此前只通知 Go 侧却保留 Java 隧道/sInstance，
+        // 形成"Go 已清、Java 仍持有（可能已死）fd"的不对称残留——下次 StartVPN 走重投
+        // 路径即命中死 fd。现统一收敛两端状态后再 stopSelf。
+        Log.i(TAG, "onTaskRemoved: full cleanup aligned with onDestroy");
+        demoteFromForeground();
         notifyServiceDestroyed();
+        closeInterface();
+        unregisterNetworkCallback();
+        sInstance = null;
         super.onTaskRemoved(rootIntent);
+        stopSelf();
     }
 
     /**
@@ -441,6 +485,8 @@ public class GoOutVpnService extends VpnService {
             Log.i(TAG, "promoteToForeground: foreground promotion succeeded, id=" + FGS_NOTIFICATION_ID);
         } catch (Throwable t) {
             Log.e(TAG, "promoteToForeground failed, VPN will still be established (degraded)", t);
+            // 不再静默降级：通知 Go 侧记录 UI 可见告警，提示用户加电池白名单/自启动。
+            try { nativeOnForegroundPromoteFailed(); } catch (Throwable ignored) {}
         }
     }
 
@@ -483,19 +529,27 @@ public class GoOutVpnService extends VpnService {
 
     private void startVpn() {
         if (mInterface != null) {
-            // 隧道已存在（系统 START_STICKY 重建、或任务移除后服务存活）：不重复 establish，
-            // 而是把现有 fd 重新交付 Go 侧，让等待中的会话接管这条活隧道。否则 Java 认为
-            // 已建立而 Go 收不到 fd，StartVPN 只能超时失败——应用被自动关闭后再打开时
-            // "VPN 看似在、v2ray 无法启动"的失配即源于此。
-            Log.i(TAG, "startVpn: interface already established, redelivering fd=" + mFd);
-            if (mFd >= 0) {
-                try {
-                    nativeStartVPNWithFD(mFd);
-                } catch (Throwable t) {
-                    Log.e(TAG, "startVpn: redeliver existing fd failed", t);
+            if (isTunnelAlive()) {
+                // 隧道已存在（系统 START_STICKY 重建、或任务移除后服务存活）：不重复 establish，
+                // 而是把现有 fd 重新交付 Go 侧，让等待中的会话接管这条活隧道。否则 Java 认为
+                // 已建立而 Go 收不到 fd，StartVPN 只能超时失败——应用被自动关闭后再打开时
+                // "VPN 看似在、v2ray 无法启动"的失配即源于此。
+                Log.i(TAG, "startVpn: interface already established, redelivering fd=" + mFd);
+                if (mFd >= 0) {
+                    try {
+                        nativeStartVPNWithFD(mFd);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "startVpn: redeliver existing fd failed", t);
+                    }
                 }
+                ensureWatchdog();
+                return;
             }
-            return;
+            // fd 已失效（系统拆除隧道但未回调 onRevoke/onDestroy）：清理后走全新 establish，
+            // 避免向 Go 侧重投死 fd——那会让 tun2socks 在死 fd 上"启动成功"，形成
+            // "应用显示已启动但系统无图标、代理黑洞"的状态分裂（症状 4 的根因）。
+            Log.w(TAG, "startVpn: stale interface detected (fd=" + mFd + "), closing and re-establishing");
+            closeInterface();
         }
         try {
             Builder builder = new Builder();
@@ -539,8 +593,9 @@ public class GoOutVpnService extends VpnService {
             try {
                 nativeStartVPNWithFD(fd);
             } catch (Throwable t) {
-                Log.e(TAG, "nativeStartVPNWithFD failed", t);
+                Log.e(TAG, "startVpn: nativeStartVPNWithFD failed", t);
             }
+            ensureWatchdog();
         } catch (Throwable t) {
             Log.e(TAG, "startVpn: exception", t);
         }
@@ -554,6 +609,7 @@ public class GoOutVpnService extends VpnService {
     }
 
     private void closeInterface() {
+        stopWatchdog();
         if (mInterface != null) {
             try {
                 mInterface.close();
@@ -584,12 +640,120 @@ public class GoOutVpnService extends VpnService {
     public void onDestroy() {
         Log.i(TAG, "onDestroy");
         // 先取消前台通知，再通知 Go 侧同步清理（清除失效的 activeVPN 与 tun2socks），
-        // 最后回收本地接口与 sInstance，避免重建后两端不同步。
+        // 最后回收本地接口、网络监听与 sInstance，避免重建后两端不同步。
         demoteFromForeground();
         notifyServiceDestroyed();
         super.onDestroy();
         closeInterface();
+        unregisterNetworkCallback();
         sInstance = null;
+    }
+
+    /**
+     * 隧道存活判定（Java 侧为唯一事实来源）：接口非空、ParcelFileDescriptor 有效、
+     * fd >= 0 且 /proc/self/fd 下仍存在。供重投前校验与看门狗轮询使用——
+     * 三者任一不满足即视为隧道已死，Go 侧不得据此报"已启动"。
+     */
+    public static boolean isTunnelAlive() {
+        GoOutVpnService inst = sInstance;
+        if (inst == null || inst.mInterface == null || inst.mFd < 0) {
+            return false;
+        }
+        try {
+            if (!inst.mInterface.isValid()) {
+                return false;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+        return new java.io.File("/proc/self/fd/" + inst.mFd).exists();
+    }
+
+    private void ensureWatchdog() {
+        watchdogHandler.removeCallbacks(watchdogTask);
+        watchdogHandler.postDelayed(watchdogTask, WATCHDOG_INTERVAL_MS);
+    }
+
+    private void stopWatchdog() {
+        watchdogHandler.removeCallbacks(watchdogTask);
+    }
+
+    /**
+     * 电池优化豁免请求（每进程一次，SharedPreferences 持久化）：国产 ROM 息屏杀后台的
+     * 头号原因。非阻塞——用户拒绝不影响 VPN 建立；前台服务 + 看门狗仍提供基础保活。
+     */
+    private void requestBatteryExemptionOnce(Context appContext) {
+        try {
+            android.content.SharedPreferences sp =
+                    appContext.getSharedPreferences("goout_prefs", Context.MODE_PRIVATE);
+            if (sp.getBoolean("battery_exemption_requested", false)) {
+                return;
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return;
+            }
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
+            if (pm == null || pm.isIgnoringBatteryOptimizations(appContext.getPackageName())) {
+                sp.edit().putBoolean("battery_exemption_requested", true).apply();
+                return;
+            }
+            Intent batIntent = new Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + appContext.getPackageName()));
+            batIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            appContext.startActivity(batIntent);
+            sp.edit().putBoolean("battery_exemption_requested", true).apply();
+            Log.i(TAG, "requestBatteryExemptionOnce: exemption dialog requested");
+        } catch (Throwable t) {
+            Log.w(TAG, "requestBatteryExemptionOnce failed", t);
+        }
+    }
+
+    /**
+     * 默认网络监听（API 24+）：Wi-Fi↔蜂窝切换可观测性。onAvailable/onLost 经 JNI 写入
+     * Go 侧 UI 日志；隧道死亡由看门狗主动收敛，此处不强制重拉核心（v2ray 内部自带重连）。
+     */
+    private void registerNetworkCallback() {
+        if (networkCallback != null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return;
+        }
+        try {
+            connectivityManager = (ConnectivityManager)
+                    getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) {
+                return;
+            }
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.network.Network network) {
+                    Log.i(TAG, "networkCallback: default network available");
+                    try { nativeOnNetworkChanged(1); } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onLost(android.network.Network network) {
+                    Log.w(TAG, "networkCallback: default network lost");
+                    try { nativeOnNetworkChanged(0); } catch (Throwable ignored) {}
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+            Log.i(TAG, "registerNetworkCallback: registered");
+        } catch (Throwable t) {
+            Log.e(TAG, "registerNetworkCallback failed", t);
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Throwable ignored) {}
+        }
+        networkCallback = null;
     }
 
     public native void nativeStartVPNWithFD(int fd);
@@ -597,4 +761,8 @@ public class GoOutVpnService extends VpnService {
     public static native void nativeOnVpnPermissionDenied();
 
     public static native void nativeNotifyServiceDestroyed();
+
+    public static native void nativeOnForegroundPromoteFailed();
+
+    public static native void nativeOnNetworkChanged(int available);
 }

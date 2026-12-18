@@ -19,6 +19,15 @@
          但前台身份仍然生效（防杀进程的核心诉求不受影响）。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- 电池优化豁免请求：国产 ROM 息屏杀后台进程的头号原因。Java 侧首次启动 VPN 时
+         通过 ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 弹出系统豁免对话框（非阻塞，
+         用户拒绝不影响 VPN 建立；前台服务 + 看门狗仍提供基础保活）。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- 默认网络变化感知（Wi-Fi↔蜂窝切换）：NetworkCallback 监听 onAvailable/onLost，
+         隧道死亡由 Java 看门狗主动 notifyServiceDestroyed 收敛，此处提供状态可观测性。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <application
         android:extractNativeLibs="true"
         android:label="GoOut"
