@@ -659,13 +659,8 @@ public class GoOutVpnService extends VpnService {
         if (inst == null || inst.mInterface == null || inst.mFd < 0) {
             return false;
         }
-        try {
-            if (!inst.mInterface.isValid()) {
-                return false;
-            }
-        } catch (Throwable t) {
-            return false;
-        }
+        // ParcelFileDescriptor 无 isValid()；mInterface/mFd 非空已在上方判定，
+        // fd 有效性由 /proc/self/fd 存在性检查覆盖。
         return new java.io.File("/proc/self/fd/" + inst.mFd).exists();
     }
 
@@ -682,7 +677,7 @@ public class GoOutVpnService extends VpnService {
      * 电池优化豁免请求（每进程一次，SharedPreferences 持久化）：国产 ROM 息屏杀后台的
      * 头号原因。非阻塞——用户拒绝不影响 VPN 建立；前台服务 + 看门狗仍提供基础保活。
      */
-    private void requestBatteryExemptionOnce(Context appContext) {
+    private static void requestBatteryExemptionOnce(Context appContext) {
         try {
             android.content.SharedPreferences sp =
                     appContext.getSharedPreferences("goout_prefs", Context.MODE_PRIVATE);
@@ -729,13 +724,13 @@ public class GoOutVpnService extends VpnService {
             }
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
-                public void onAvailable(android.network.Network network) {
+                public void onAvailable(android.net.Network network) {
                     Log.i(TAG, "networkCallback: default network available");
                     try { nativeOnNetworkChanged(1); } catch (Throwable ignored) {}
                 }
 
                 @Override
-                public void onLost(android.network.Network network) {
+                public void onLost(android.net.Network network) {
                     Log.w(TAG, "networkCallback: default network lost");
                     try { nativeOnNetworkChanged(0); } catch (Throwable ignored) {}
                 }

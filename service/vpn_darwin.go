@@ -118,14 +118,19 @@ func OpenAppClassification() error {
 func parseProxyState(out string) (enabled bool, host, port string) {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		lower := strings.ToLower(line)
-		switch {
-		case strings.HasPrefix(lower, "enabled:"):
-			enabled = strings.EqualFold(strings.TrimSpace(line[len("enabled:"):]), "yes")
-		case strings.HasPrefix(lower, "server:"):
-			host = strings.TrimSpace(line[len("server:"):])
-		case strings.HasPrefix(lower, "port:"):
-			port = strings.TrimSpace(line[len("port:"):])
+		idx := strings.Index(line, ":")
+		if idx < 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:idx]))
+		val := strings.TrimSpace(line[idx+1:])
+		switch key {
+		case "enabled":
+			enabled = strings.EqualFold(val, "yes")
+		case "server":
+			host = val
+		case "port":
+			port = val
 		}
 	}
 	return
