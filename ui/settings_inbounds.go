@@ -146,16 +146,18 @@ func (b *inboundsBuilder) usedPort() int {
 func (b *inboundsBuilder) nextInboundPort() int { return b.usedPort() + 1 }
 
 // nextInboundTag 取最大的 in-N 序号加一；无 in-N tag 时回退按列表长度编号。
+// 序号比较必须走数值而非字符串："in-10" < "in-9"（字典序 '1'<'9'），
+// 字符串比较会让 ≥10 条入站时新条目拿到与既有条目重复的 tag。
 func (b *inboundsBuilder) nextInboundTag(listLen int) string {
-	max := "in-" + strconv.Itoa(listLen)
+	maxN := listLen
 	for _, ib := range b.cfg.Inbounds {
 		if ib != nil && strings.HasPrefix(ib.Tag, "in-") {
-			if n, err := strconv.Atoi(ib.Tag[3:]); err == nil && "in-"+strconv.Itoa(n+1) > max {
-				max = "in-" + strconv.Itoa(n+1)
+			if n, err := strconv.Atoi(ib.Tag[3:]); err == nil && n+1 > maxN {
+				maxN = n + 1
 			}
 		}
 	}
-	return max
+	return "in-" + strconv.Itoa(maxN)
 }
 
 // addInbound 追加一条默认 socks 入站（含嗅探与无鉴权设置，与原模板一致）。

@@ -70,6 +70,8 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	v.emitLog("[Stub-VPN] Stopping cross-platform TUN simulation")
 	jni.StopTun2Socks()
+	// 秒停接线：取消 StartTun2Socks 建立的代理 Context，使在途转发任务立即中止。
+	jni.CancelProxyContext()
 	v.active = false
 	v.notifyStateChange()
 	return nil

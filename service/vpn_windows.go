@@ -189,6 +189,53 @@ func OpenAppClassification() error {
 	return nil
 }
 
+// isStaleGoOutProxy 报告 ProxyServer 值是否为 GoOut 异常退出后残留的死代理。
+// GoOut 在 Windows 10+ 写入 "socks=127.0.0.1:PORT" / "socks=localhost:PORT"；
+// 若进程崩溃未执行 StopVPN，该值留在注册表且指向已不存在的本地端口，
+// WinINET 会把全部流量发往死端口造成黑洞。用户手动配置 socks= 环回代理极罕见，
+// 因此以 "socks=" + 环回主机为启发式判据；裸 host:port（旧版回退）不在此列，
+// 避免误删用户手动的 HTTP 代理。
+func isStaleGoOutProxy(server string) bool {
+	if !strings.HasPrefix(server, "socks=") {
+		return false
+	}
+	rest := server[len("socks="):]
+	host, _, ok := strings.Cut(rest, ":")
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost":
+		return true
+	}
+	return false
+}
+
+// cleanStaleGoOutProxy 在 StartVPN 备份前清除上次崩溃残留的 GoOut 死代理。
+// 检测不到残留时为零开销快路径（仅一次注册表读）；检测到则通过 powershell
+// 删除 ProxyServer 并关闭 ProxyEnable，使后续备份捕获"原本不存在"状态，
+// StopVPN 恢复逻辑无需特殊分支。失败不阻断启动（残留仍在，下次 Start 重试）。
+func (v *VPNServiceManager) cleanStaleGoOutProxy() {
+	key, err := registry.OpenKey(registry.CURRENT_USER, winProxyRegKey, registry.QUERY_VALUE)
+	if err != nil {
+		return
+	}
+	server, state := readHKStringValue(key, "ProxyServer")
+	key.Close()
+	if state != proxyPresent || !isStaleGoOutProxy(server) {
+		return
+	}
+
+	v.emitLog("[Windows-SystemProxy] Detected stale GoOut proxy residue (%q) from previous crash; cleaning before backup", server)
+	psCmd := strings.Join([]string{
+		fmt.Sprintf("Remove-ItemProperty -Path '%s' -Name ProxyServer -ErrorAction SilentlyContinue", winProxyRegPath),
+		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 0", winProxyRegPath),
+	}, "; ")
+	if err := runHiddenCommandRun("powershell", "-Command", psCmd); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to clean stale proxy residue: %v", err)
+	}
+}
+
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	// 整段 "备份 → 写代理" 命令序列由 proxyMu 串行化，且不持有 v.mu：
@@ -204,6 +251,11 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	v.mu.Unlock()
 
 	v.emitLog("[Windows-SystemProxy] Enabling Windows System Proxy: %s", socksAddr)
+
+	// 崩溃恢复：先清除上次异常退出残留的 GoOut 死代理（socks=127.0.0.1:PORT），
+	// 使下方备份捕获"原本不存在"状态；否则残留值会被当作"用户原值"备份并在
+	// StopVPN 时恢复，永久固化黑洞代理。
+	v.cleanStaleGoOutProxy()
 
 	// 覆盖系统代理前备份用户原有设置，StopVPN 据此恢复，避免清除手动配置的代理。
 	// 备份失败不阻断启动流程，仅在恢复阶段跳过对应项并告警。

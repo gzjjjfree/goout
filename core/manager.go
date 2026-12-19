@@ -831,7 +831,23 @@ func startInstanceWithTimeout(ctx context.Context, config []byte, timeout time.D
 			}
 			return nil, fmt.Errorf("v2ray core StartInstance cancelled by context: %w", ctx.Err())
 		case <-time.After(5 * time.Second):
-			log.Printf("[V2rayManager] StartInstance still pending after ctx cancellation + 5s grace; instance may leak")
+			// 放弃等待后仍可能迟到完成：done 缓冲为 1，生产者不会阻塞；
+			// 由补偿 goroutine 接管迟到的实例并 Close，杜绝孤儿泄漏。
+			log.Printf("[V2rayManager] StartInstance still pending after ctx cancellation + 5s grace; spawning orphan-closer")
+			go func() {
+				res := <-done
+				if res.inst == nil {
+					return
+				}
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("[V2rayManager] orphaned instance Close panic: %v", r)
+						}
+					}()
+					_ = res.inst.Close()
+				}()
+			}()
 			return nil, fmt.Errorf("v2ray core StartInstance cancelled by context: %w", ctx.Err())
 		}
 	case <-timer.C:
@@ -854,7 +870,23 @@ func startInstanceWithTimeout(ctx context.Context, config []byte, timeout time.D
 			}
 			return nil, fmt.Errorf("v2ray core StartInstance timed out after %s", timeout)
 		case <-time.After(5 * time.Second):
-			log.Printf("[V2rayManager] StartInstance still pending after timeout + 5s grace; instance may leak")
+			// 放弃等待后仍可能迟到完成：done 缓冲为 1，生产者不会阻塞；
+			// 由补偿 goroutine 接管迟到的实例并 Close，杜绝孤儿泄漏。
+			log.Printf("[V2rayManager] StartInstance still pending after timeout + 5s grace; spawning orphan-closer")
+			go func() {
+				res := <-done
+				if res.inst == nil {
+					return
+				}
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("[V2rayManager] orphaned instance Close panic: %v", r)
+						}
+					}()
+					_ = res.inst.Close()
+				}()
+			}()
 			return nil, fmt.Errorf("v2ray core StartInstance timed out after %s", timeout)
 		}
 	}

@@ -117,6 +117,11 @@ func StartTun2Socks(fd int, tunAddr, gateway, socksServer string) error {
 		proxyURL = "socks5://" + proxyURL
 	}
 
+	// 设备校验通过后、引擎插入前建立可取消 Context（顶替上一次会话残留）：
+	// 启动必然失败的分支（如 Linux stub）不会留下无人取消的 Context；
+	// StopVPN 路径经 CancelProxyContext 取消它，实现"秒停"语义的接线闭环。
+	InitProxyContext()
+
 	if enabled {
 		log.Printf("[Tun2Socks] Inserting engine config: Device=%s, Proxy=%s", deviceStr, proxyURL)
 	}

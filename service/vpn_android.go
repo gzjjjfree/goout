@@ -229,13 +229,21 @@ static void androidSetProxyApps(uintptr_t envPtr, uintptr_t activityPtr, const c
     }
 
     jclass stringClass = (*env)->FindClass(env, "java/lang/String");
-    jmethodID addMethod = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, list), "add", "(Ljava/lang/Object;)Z");
+    jclass listObjClass = (*env)->GetObjectClass(env, list);
+    jmethodID addMethod = NULL;
+    if (listObjClass) {
+        addMethod = (*env)->GetMethodID(env, listObjClass, "add", "(Ljava/lang/Object;)Z");
+    }
     if (!addMethod || !stringClass) {
         __android_log_print(ANDROID_LOG_ERROR, GOOUT_LOG_TAG, "androidSetProxyApps: GetMethodID add failed");
+        if (listObjClass) (*env)->DeleteLocalRef(env, listObjClass);
+        if (stringClass) (*env)->DeleteLocalRef(env, stringClass);
         (*env)->DeleteLocalRef(env, list);
         (*env)->DeleteLocalRef(env, cls);
         return;
     }
+    (*env)->DeleteLocalRef(env, listObjClass);
+    (*env)->DeleteLocalRef(env, stringClass);
 
     for (int i = 0; i < count; i++) {
         if (packageNames[i] == NULL) continue;
@@ -843,11 +851,14 @@ func updateAndroidFD(fd int) {
 		return
 	}
 
-	// 在持有 v.mu 的情况下同时读取 v 与其 socksAddr，确保二者属于同一个会话。
+	// 在持有 v.mu 的情况下同时读取 v 与其 socksAddr/tunIP/gateway，确保二者属于同一个会话。
 	// 这样即使后续 StopVPN→StartVPN 替换了全局 activeVPN，
 	// 本 goroutine 仍使用启动时绑定的地址，不会被后续会话污染。
+	// tunIP/gateway 一并在此临界区读取，消除 updateAndroidFD goroutine 无锁读的数据竞争
+	//（与 readoptTunnel 的捕获模式一致）。
 	v.mu.Lock()
 	socksToUse := v.socksAddr
+	tunIP, gateway := v.tunIP, v.gateway
 	v.mu.Unlock()
 	if socksToUse == "" {
 		socksToUse = "127.0.0.1:10909"
@@ -877,7 +888,7 @@ func updateAndroidFD(fd int) {
 				return
 			}
 		}
-		if err := jni.StartTun2Socks(fd, v.tunIP, v.gateway, socksToUse); err != nil {
+		if err := jni.StartTun2Socks(fd, tunIP, gateway, socksToUse); err != nil {
 			emitLog("[Android-VPN] Failed to start tun2socks with real FD=%d: %v", fd, err)
 			if v.isActiveForGeneration(startGen) {
 				v.mu.Lock()
@@ -1093,6 +1104,8 @@ func (v *VPNServiceManager) StopVPN() error {
 	v.emitLog("[Android-VPN] Stopping Android VpnService TUN tunnel")
 
 	jni.StopTun2Socks()
+	// 秒停接线：取消 StartTun2Socks 建立的代理 Context，使在途转发任务立即中止。
+	jni.CancelProxyContext()
 	triggerAndroidStopVpnService()
 
 	return nil

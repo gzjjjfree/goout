@@ -109,7 +109,10 @@ func writeFileIfContentChanged(path string, content []byte) error {
 
 // WriteFileAtomic 以"同目录临时文件 + 原子 rename"方式将 content 写入 path：
 // 写入中途崩溃/断电只会残留临时文件，目标文件保持原有完整内容，
-// 避免直接 os.WriteFile 原地覆盖导致 JSON/配置截断。成功后目标文件权限为 0644。
+// 避免直接 os.WriteFile 原地覆盖导致 JSON/配置截断。成功后目标文件权限为 0600。
+//
+// 权限说明：goout.json / config_save.json 可能包含 VLESS UUID、Trojan 密码等
+// 敏感凭证，0644 会使同机其他用户可读；统一降为 0600（仅属主读写）。
 func WriteFileAtomic(path string, content []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".goout-tmp-*")
@@ -129,8 +132,9 @@ func WriteFileAtomic(path string, content []byte) error {
 	if err := tmp.Sync(); err != nil {
 		return fail(err)
 	}
-	// CreateTemp 默认 0600，对齐原直接写入的 0644 惯例。
-	if err := tmp.Chmod(0644); err != nil {
+	// CreateTemp 默认即 0600；含凭证的配置文件必须仅属主可读写，
+	// 不再放宽到 0644（避免同机其他用户读取 UUID/密码）。
+	if err := tmp.Chmod(0600); err != nil {
 		return fail(err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -407,6 +411,18 @@ func SaveConfig(path string, cfg *Config) error {
 		return err
 	}
 	return WriteFileAtomic(path, data)
+}
+
+// BackupConfigFile 将 path 的当前磁盘内容复制为 backupPath（覆盖旧备份）。
+// 用于配置损坏/不可解析时保留原始字节：回退默认配置后若直接 SaveConfig
+// 会覆盖用户原文件，先备份则主题/日志/TUN 等偏好仍可找回。
+// 两个路径都经 ResolvePath 归一到执行目录；源文件不可读时返回错误由调用方提示。
+func BackupConfigFile(path, backupPath string) error {
+	src, err := os.ReadFile(ResolvePath(path))
+	if err != nil {
+		return fmt.Errorf("read config for backup %s: %w", path, err)
+	}
+	return WriteFileAtomic(ResolvePath(backupPath), src)
 }
 
 func GetDefaultConfigBytes() []byte {

@@ -2,6 +2,9 @@
 package main
 
 import (
+	"errors"
+	"log"
+
 	"fyne.io/fyne/v2/app"
 	"github.com/gzjjjfree/goout/core"
 	"github.com/gzjjjfree/goout/core/statusbar"
@@ -15,7 +18,15 @@ func main() {
 
 	// 2. 从持久化配置读取日志开关，同步到 core 全局开关。
 	//    默认开启（与历史行为一致）；用户上次选择"静默运行"则关闭。
-	cfg, _ := data.LoadConfig("config_save.json")
+	cfg, cfgErr := data.LoadConfig("config_save.json")
+	// 文件存在但损坏/不可解析：先把原文件备份为 config_save.json.bak 再回退默认值，
+	// 避免后续 SaveConfig 直接覆盖用户原始数据（主题/日志/TUN 等偏好可自 .bak 找回）。
+	configCorrupted := cfgErr != nil && !errors.Is(cfgErr, data.ErrConfigNotFound)
+	if configCorrupted {
+		if bakErr := data.BackupConfigFile("config_save.json", "config_save.json.bak"); bakErr != nil {
+			log.Printf("[GoOut] 备份损坏配置失败: %v", bakErr)
+		}
+	}
 	if cfg != nil {
 		core.SetLogEnabled(cfg.LogEnabled)
 	}
@@ -23,6 +34,11 @@ func main() {
 	core.SetupLogCapture()
 
 	core.InstallStdioCapture() // ← 加这一行：在启动 V2Ray / tun2socks 之前，把 stdout/stderr 注入日志栏
+
+	// 日志管线就绪后再上报损坏告警，确保提示同时进入 goout.log 与 UI 日志栏。
+	if configCorrupted {
+		log.Printf("[GoOut] 警告：config_save.json 解析失败（%v），已回退默认配置；原文件已备份为 config_save.json.bak", cfgErr)
+	}
 
 	// 主题策略：默认明亮；用户可在主面板切换明亮/深暗，选择持久化到 config_save.json。
 	// Fyne v2 的变体在 app 创建时固化，运行时无法通过 SetTheme 重新计算，

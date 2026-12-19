@@ -574,6 +574,28 @@ jobs:
           cp macos-app/*.zip release_assets/ 2>/dev/null || true
           cp windows-exe/GoOut.exe release_assets/GoOut_Windows_x64.exe 2>/dev/null || true
 
+      # 产物完整性门禁：上方复制用 `|| true` 容忍平台缺建（workflow_dispatch 可选
+      # target_os，未选中的 job 被 skip 属正常）；但若某平台构建 **成功** 而其产物
+      # 缺失，说明下载/改名环节静默失败——此时必须让 release 失败，杜绝发布不完整包。
+      - name: Verify artifact integrity
+        env:
+          ANDROID_RESULT: ${{ needs.build-android.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+          WINDOWS_RESULT: ${{ needs.build-windows.result }}
+        run: |
+          fail=0
+          have() { [ -n "$(ls $1 2>/dev/null)" ]; }
+          if [ "$ANDROID_RESULT" = "success" ] && ! have 'release_assets/GoOut.apk'; then
+            echo "::error::build-android succeeded but GoOut.apk missing from release_assets"; fail=1
+          fi
+          if [ "$MACOS_RESULT" = "success" ] && ! have 'release_assets/*.zip'; then
+            echo "::error::build-macos succeeded but no zip artifact in release_assets"; fail=1
+          fi
+          if [ "$WINDOWS_RESULT" = "success" ] && ! have 'release_assets/GoOut_Windows_x64.exe'; then
+            echo "::error::build-windows succeeded but GoOut_Windows_x64.exe missing from release_assets"; fail=1
+          fi
+          exit $fail
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
