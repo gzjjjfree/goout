@@ -846,6 +846,12 @@ func SetupDashboard(w fyne.Window) {
 			lineSelect.Enable()
 			silentCheck.Enable()
 			themeSelect.Enable()
+			// updateStatus 只修正按钮文字与按运行状态的启停，本身不会
+			// Enable 按钮（扫描锁定前按钮从未被它管理过）；这里先统一
+			// 恢复可用，再由 updateStatus 按真实运行状态收紧禁用项。
+			v2rayBtn.Enable()
+			vpnBtn.Enable()
+			configBtn.Enable()
 			updateStatus()
 		} else {
 			lineSelect.Disable()

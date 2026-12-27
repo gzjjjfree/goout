@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -65,7 +66,7 @@ func defaultCFScanParams(cfg *data.Config) cfScanParams {
 		IPv4:       true,
 		IPv6:       true,
 		KeepNum:    3,
-		PerSegment: 500,
+		PerSegment: 200,
 		Speed:      2,
 		WsPath:     wsPath,
 	}
@@ -113,7 +114,7 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 		{Text: "ws路径", Widget: wsEntry},
 	}
 
-	dialog.ShowForm("运行 cf-scanner 优选 IP", "确认", "取消", items, func(ok bool) {
+	d := dialog.NewForm("运行 cf-scanner 优选 IP", "确认", "取消", items, func(ok bool) {
 		if !ok {
 			done(false, cfScanParams{})
 			return
@@ -133,7 +134,23 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 			WsPath:     strings.TrimSpace(wsEntry.Text),
 		})
 	}, w)
+
+	// 弹窗宽度：在可见区域（桌面端为父窗口画布，Android 端窗口即屏幕）
+	// 左右各留 customLineDialogSideMargin 的边距，其余撑满。
+	// Fyne v2 无公开的屏幕尺寸 API，父窗口画布是跨平台最接近「屏幕」的参照。
+	// 高度保持表单自然高度；宽度不小于表单最小宽度（Resize 内部也会钳制）。
+	if size := w.Canvas().Size(); size.Width > 0 {
+		width := size.Width - 2*customLineDialogSideMargin
+		if minSize := d.MinSize(); width < minSize.Width {
+			width = minSize.Width
+		}
+		d.Resize(fyne.NewSize(width, d.MinSize().Height))
+	}
+	d.Show()
 }
+
+// customLineDialogSideMargin 是自定义线路配置弹窗与可见区域左右边缘的边距（像素）。
+const customLineDialogSideMargin = 20
 
 func validatePositiveIntEntry(name string) func(string) error {
 	return func(s string) error {
@@ -156,29 +173,76 @@ func validatePositiveFloatEntry(name string) func(string) error {
 }
 
 // cfScanLogger 把 dashboard 日志管线适配为 cf-scanner 的 Logger / ProgressLogger 接口。
-// cf-scanner 的进度条经 io.Writer 输出渲染片段（无换行、含 \r 控制字符），
-// 而真实日志消息均以 \n 结尾；这里只转发以换行结束的完整行、丢弃进度条片段，
-// 避免 UI 日志框被进度条渲染垃圾污染。
+// cf-scanner 有两类输出：语义日志（WriteLog 带 \n 结尾）与进度条渲染片段
+// （经 io.Writer 转发、无 \n、含 \r 控制字符）。语义日志逐行转发到 UI 日志框；
+// 进度片段累积在缓冲区，由后台协程每秒提取最新渲染段转发为一条进度行——
+// 既不让日志框被高频渲染刷屏，也保证测速过程有可见进度。
 type cfScanLogger struct {
-	mu  sync.Mutex
-	buf strings.Builder
-	on  func(string)
+	mu   sync.Mutex
+	frag strings.Builder
+	on   func(string)
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
-// WriteLog 实现 cf-scanner 的日志接口：按换行切行后逐行转发。
+func newCFScanLogger(on func(string)) *cfScanLogger {
+	l := &cfScanLogger{on: on, stopCh: make(chan struct{})}
+	go l.progressLoop()
+	return l
+}
+
+// stop 结束进度转发协程，并把最后一条进度渲染刷入日志框。
+func (l *cfScanLogger) stop() {
+	l.stopOnce.Do(func() { close(l.stopCh) })
+}
+
+func (l *cfScanLogger) progressLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.stopCh:
+			l.emitProgress()
+			return
+		case <-ticker.C:
+			l.emitProgress()
+		}
+	}
+}
+
+// emitProgress 从片段缓冲提取最新进度条渲染段并转发（进度条同一行
+// 以 \r 反复重写，取最后一段非空内容）。
+func (l *cfScanLogger) emitProgress() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.frag.String()
+	if s == "" {
+		return
+	}
+	l.frag.Reset()
+	seg := s
+	if i := strings.LastIndexByte(seg, '\r'); i >= 0 {
+		seg = seg[i+1:]
+	}
+	seg = strings.TrimSpace(seg)
+	if seg == "" || l.on == nil {
+		return
+	}
+	l.on(seg)
+}
+
+// WriteLog 实现 cf-scanner 的日志接口：带 \n 的语义日志逐行转发；
+// 无 \n 的进度条渲染片段累积到缓冲，由 progressLoop 节流转发。
 func (l *cfScanLogger) WriteLog(msg string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.buf.WriteString(msg)
-	for {
-		s := l.buf.String()
-		i := strings.IndexByte(s, '\n')
-		if i < 0 {
-			return
-		}
-		line := strings.TrimRight(s[:i], "\r")
-		l.buf.Reset()
-		l.buf.WriteString(s[i+1:])
+	if !strings.Contains(msg, "\n") {
+		l.frag.WriteString(msg)
+		return
+	}
+	for _, line := range strings.Split(msg, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if line != "" && l.on != nil {
 			l.on(line)
 		}
@@ -222,7 +286,8 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string)) 
 	if p.IPv6 {
 		conf.IPv6FilePath = "ips-v6.txt"
 	}
-	logger := &cfScanLogger{on: onLog}
+	logger := newCFScanLogger(onLog)
+	defer logger.stop()
 	// Check() 钳制非法参数并返回告警：告警转发到 UI 日志框，避免参数被静默修改。
 	for _, warn := range conf.Check() {
 		onLog(strings.TrimRight(warn, "\n"))
