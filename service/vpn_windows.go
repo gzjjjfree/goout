@@ -4,12 +4,11 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"net"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -17,15 +16,13 @@ import (
 )
 
 const (
-	// winProxyRegPath 是 HKCU 下 WinINET 代理设置的注册表路径（PowerShell 写法）。
-	winProxyRegPath = `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-	// winProxyRegKey 是同一键在 registry.OpenKey 中使用的路径（不含 HKCU 前缀）。
+	// winProxyRegKey 是 HKCU 下 WinINET 代理设置的注册表路径
+	// （golang.org/x/sys/windows/registry 写法，不含 HKCU 前缀）。
 	winProxyRegKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 
-	// windowsCmdTimeout 限制单次 powershell 调用的时长：命令虽已移出 v.mu 临界区
-	// （proxyMu 串行化），仍可能长时间占用 proxyMu 并拖住调用方 goroutine，
-	// 超时兜底避免 UI 按钮长时间处于禁用态（与 darwin 侧一致）。
-	windowsCmdTimeout = 15 * time.Second
+	// winProxyOverrideValue 是 GoOut 启用代理时写入的 ProxyOverride 默认值
+	// （环回与私网地址不走代理，与原 PowerShell 实现一致）。
+	winProxyOverrideValue = `localhost;127.*;10.*;172.16.*;192.168.*;<local>`
 )
 
 // windowsMajor 记录运行时检测到的 Windows 主版本号。
@@ -57,26 +54,11 @@ func isWindows10OrLater() bool {
 	return windowsMajor >= 10
 }
 
-// runHiddenCommand 执行隐藏窗口的命令并返回合并输出，带超时保护。
-func runHiddenCommand(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), windowsCmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
-	}
-	return cmd.CombinedOutput()
-}
-
-// runHiddenCommandRun 执行隐藏窗口的命令（不捕获输出），带超时保护。
-func runHiddenCommandRun(name string, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), windowsCmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
-	}
-	return cmd.Run()
+// openWinProxyKey 打开 HKCU 下的 WinINET 代理注册表键。
+// 写操作（SetStringValue/SetDWordValue/DeleteValue）要求句柄以 SET_VALUE 打开
+// （RegSetValueEx/RegDeleteValue 的硬性要求），读操作只需 QUERY_VALUE。
+func openWinProxyKey(access uint32) (registry.Key, error) {
+	return registry.OpenKey(registry.CURRENT_USER, winProxyRegKey, access)
 }
 
 // proxyValueState 表示备份到的单个 HKCU 代理项的原始状态。
@@ -124,11 +106,10 @@ func readHKStringValue(key registry.Key, name string) (string, proxyValueState) 
 
 // backupWindowsProxySettings 读取 HKCU 下 ProxyServer / ProxyOverride 的原始值。
 // 直接走注册表 API（golang.org/x/sys/windows/registry）而不再起一个 powershell：
-// StartVPN 全程持有 v.mu，避免子进程挂起时把锁一起拖住；同时能区分"值不存在"与
-// "读取失败"两种状态，供 StopVPN 决定是删除还是写回原值。
+// 能区分"值不存在"与"读取失败"两种状态，供 StopVPN 决定是删除还是写回原值。
 func backupWindowsProxySettings() windowsProxyBackup {
 	var b windowsProxyBackup
-	key, err := registry.OpenKey(registry.CURRENT_USER, winProxyRegKey, registry.QUERY_VALUE)
+	key, err := openWinProxyKey(registry.QUERY_VALUE)
 	if err != nil {
 		// 打开失败：两项均为 proxyUnknown（零值），StopVPN 跳过恢复并告警。
 		return b
@@ -140,28 +121,24 @@ func backupWindowsProxySettings() windowsProxyBackup {
 	return b
 }
 
-// restoreProxyStatements 按备份状态生成单个 HKCU 代理项的恢复语句。
-func (v *VPNServiceManager) restoreProxyStatements(name, value string, state proxyValueState) []string {
+// restoreProxyValue 按备份状态恢复单个 HKCU 代理项（调用方已持有可写句柄）：
+//   - proxyPresent：写回用户原有值；
+//   - proxyAbsent：删除该值，确保停止后不残留 GoOut 写入的 socks= 地址；
+//   - proxyUnknown：跳过并告警，保留注册表现状（备份读取失败时不误删用户配置）。
+func (v *VPNServiceManager) restoreProxyValue(key registry.Key, name, value string, state proxyValueState) {
 	switch state {
 	case proxyPresent:
-		// 原值来自注册表，属用户可控内容，必须做 PowerShell 单引号转义防注入。
-		return []string{fmt.Sprintf("Set-ItemProperty -Path '%s' -Name %s -Value '%s'",
-			winProxyRegPath, name, escapePowerShellSingleQuote(value))}
+		if err := key.SetStringValue(name, value); err != nil {
+			v.emitLog("[Windows-SystemProxy] WARNING: failed to restore %s: %v", name, err)
+		}
 	case proxyAbsent:
-		// 原本不存在该值：删除 GoOut 写入的代理串，确保停止后不残留 socks= 地址。
-		return []string{fmt.Sprintf("Remove-ItemProperty -Path '%s' -Name %s -ErrorAction SilentlyContinue",
-			winProxyRegPath, name)}
+		// 值本就不存在（或已被删除）时 ErrNotExist 属预期，静默跳过。
+		if err := key.DeleteValue(name); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			v.emitLog("[Windows-SystemProxy] WARNING: failed to delete %s: %v", name, err)
+		}
 	default:
 		v.emitLog("[Windows-SystemProxy] WARNING: original %s was not backed up; leaving registry value unchanged", name)
-		return nil
 	}
-}
-
-// escapePowerShellSingleQuote 转义 PowerShell 单引号字符串中的单引号。
-// 在 PowerShell 中，单引号字符串内的单引号通过 doubled (”) 表示。
-// 此函数用于安全地将用户可控值嵌入 PowerShell -Command 参数字符串。
-func escapePowerShellSingleQuote(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
 }
 
 // CheckVPNPermission 在 Windows 上恒返回 true（系统代理无需额外授权）。
@@ -189,57 +166,105 @@ func OpenAppClassification() error {
 	return nil
 }
 
-// isStaleGoOutProxy 报告 ProxyServer 值是否为 GoOut 异常退出后残留的死代理。
-// GoOut 在 Windows 10+ 写入 "socks=127.0.0.1:PORT" / "socks=localhost:PORT"；
-// 若进程崩溃未执行 StopVPN，该值留在注册表且指向已不存在的本地端口，
-// WinINET 会把全部流量发往死端口造成黑洞。用户手动配置 socks= 环回代理极罕见，
-// 因此以 "socks=" + 环回主机为启发式判据；裸 host:port（旧版回退）不在此列，
-// 避免误删用户手动的 HTTP 代理。
-func isStaleGoOutProxy(server string) bool {
+// parseLoopbackSocksProxy 解析 WinINET 的 "socks=host:port" ProxyServer 值：
+// 主机为环回地址（127.0.0.1/localhost，大小写不敏感）时返回 host 与 port，
+// 否则 ok=false。裸 host:port（旧版回退）、非环回主机、缺端口均不匹配，
+// 避免误判用户手动的 HTTP 代理。
+func parseLoopbackSocksProxy(server string) (host, port string, ok bool) {
 	if !strings.HasPrefix(server, "socks=") {
-		return false
+		return "", "", false
 	}
 	rest := server[len("socks="):]
-	host, _, ok := strings.Cut(rest, ":")
-	if !ok {
+	h, p, found := strings.Cut(rest, ":")
+	if !found {
+		return "", "", false
+	}
+	switch strings.ToLower(h) {
+	case "127.0.0.1", "localhost":
+		return h, p, true
+	}
+	return "", "", false
+}
+
+// isStaleGoOutProxy 报告 ProxyServer 值是否形似 GoOut 崩溃残留（语法判据：
+// "socks=" + 环回主机）。GoOut 在 Windows 10+ 写入 "socks=127.0.0.1:PORT" /
+// "socks=localhost:PORT"；若进程崩溃未执行 StopVPN，该值留在注册表且指向已
+// 不存在的本地端口，WinINET 会把全部流量发往死端口造成黑洞。
+// 注意：用户手动配置的存活环回 socks 代理同样命中该语法，是否真为死代理
+// 由调用方经端口活性复查决定（见 cleanStaleGoOutProxy）。
+func isStaleGoOutProxy(server string) bool {
+	_, _, ok := parseLoopbackSocksProxy(server)
+	return ok
+}
+
+// portListening 报告 addr 能否在 timeout 内建立 TCP 连接。
+// 用于区分"崩溃残留的死端口"与"用户存活的手动代理"。
+func portListening(addr string, timeout time.Duration) bool {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
 		return false
 	}
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "localhost":
-		return true
-	}
-	return false
+	_ = conn.Close()
+	return true
 }
 
 // cleanStaleGoOutProxy 在 StartVPN 备份前清除上次崩溃残留的 GoOut 死代理。
-// 检测不到残留时为零开销快路径（仅一次注册表读）；检测到则通过 powershell
-// 删除 ProxyServer 并关闭 ProxyEnable，使后续备份捕获"原本不存在"状态，
+// 检测不到残留时为零开销快路径（仅一次注册表读 + 一次环回端口探测）；
+// 语法命中后再做端口活性复查：端口仍在监听说明是用户存活的手动 socks 代理，
+// 保留不动；仅当端口已死（崩溃残留的典型特征）才经注册表 API 删除
+// ProxyServer 并关闭 ProxyEnable，使后续备份捕获"原本不存在"状态，
 // StopVPN 恢复逻辑无需特殊分支。失败不阻断启动（残留仍在，下次 Start 重试）。
 func (v *VPNServiceManager) cleanStaleGoOutProxy() {
-	key, err := registry.OpenKey(registry.CURRENT_USER, winProxyRegKey, registry.QUERY_VALUE)
+	key, err := openWinProxyKey(registry.QUERY_VALUE)
 	if err != nil {
 		return
 	}
 	server, state := readHKStringValue(key, "ProxyServer")
 	key.Close()
-	if state != proxyPresent || !isStaleGoOutProxy(server) {
+	if state != proxyPresent {
+		return
+	}
+	host, port, ok := parseLoopbackSocksProxy(server)
+	if !ok {
+		return
+	}
+	// 活性复查：端口仍被监听 → 用户存活的手动 socks 代理（如 v2rayN/clash），
+	// 不是崩溃残留，保留；端口已死才清理。端口非法时保守视为非残留
+	// （GoOut 残留必为合法端口，非法值不可能是其写入的）。
+	p, convErr := strconv.Atoi(port)
+	if convErr != nil || p <= 0 || p > 65535 {
+		return
+	}
+	dialHost := host
+	if strings.EqualFold(host, "localhost") {
+		dialHost = "127.0.0.1"
+	}
+	if portListening(fmt.Sprintf("%s:%d", dialHost, p), 500*time.Millisecond) {
+		v.emitLog("[Windows-SystemProxy] ProxyServer %q points to a live loopback port; keeping it (user-configured proxy)", server)
 		return
 	}
 
 	v.emitLog("[Windows-SystemProxy] Detected stale GoOut proxy residue (%q) from previous crash; cleaning before backup", server)
-	psCmd := strings.Join([]string{
-		fmt.Sprintf("Remove-ItemProperty -Path '%s' -Name ProxyServer -ErrorAction SilentlyContinue", winProxyRegPath),
-		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 0", winProxyRegPath),
-	}, "; ")
-	if err := runHiddenCommandRun("powershell", "-Command", psCmd); err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to clean stale proxy residue: %v", err)
+	wkey, err := openWinProxyKey(registry.SET_VALUE)
+	if err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to open proxy registry key for cleanup: %v", err)
+		return
+	}
+	defer wkey.Close()
+	if err := wkey.DeleteValue("ProxyServer"); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to delete stale ProxyServer: %v", err)
+	}
+	if err := wkey.SetDWordValue("ProxyEnable", 0); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to disable ProxyEnable after cleanup: %v", err)
 	}
 }
 
 // StartVPN enables Windows System Proxy pointing to the local SOCKS/HTTP proxy address.
+// 全部经 golang.org/x/sys/windows/registry 直接操作 HKCU，不再冷启动 powershell
+// 子进程：消除 shell 拼接注入面，且免去 0.5~2s 的进程冷启动开销。
 func (v *VPNServiceManager) StartVPN(socksAddr string) error {
-	// 整段 "备份 → 写代理" 命令序列由 proxyMu 串行化，且不持有 v.mu：
-	// powershell（单步可达 15s）不再拖住 v.mu，IsRunning()/updateStatus 仅短暂争锁。
+	// 整段 "备份 → 写代理" 序列由 proxyMu 串行化，且不持有 v.mu：
+	// IsRunning()/updateStatus 仅短暂争锁。
 	v.proxyMu.Lock()
 	defer v.proxyMu.Unlock()
 
@@ -291,20 +316,26 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 		}
 	}
 
-	// 对 proxyServerValue 进行 PowerShell 单引号转义，防止命令注入。
-	// PowerShell 单引号字符串内的单引号通过 doubled ('') 表示。
-	escapedProxy := escapePowerShellSingleQuote(proxyServerValue)
-	psCmd := strings.Join([]string{
-		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 1", winProxyRegPath),
-		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyServer -Value '%s'", winProxyRegPath, escapedProxy),
-		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyOverride -Value 'localhost;127.*;10.*;172.16.*;192.168.*;<local>'", winProxyRegPath),
-	}, "; ")
-
-	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
-	err := runHiddenCommandRun("powershell", "-Command", psCmd)
+	// 直接写注册表：ProxyEnable=1、ProxyServer、ProxyOverride。
+	// 写句柄需 SET_VALUE 权限（RegSetValueEx 的硬性要求）。
+	key, err := openWinProxyKey(registry.SET_VALUE)
 	if err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to set system proxy: %v", err)
-		return fmt.Errorf("failed to set windows system proxy: %w", err)
+		v.emitLog("[Windows-SystemProxy] Failed to open proxy registry key: %v", err)
+		return fmt.Errorf("failed to open windows proxy registry key: %w", err)
+	}
+	defer key.Close()
+
+	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to set ProxyEnable: %v", err)
+		return fmt.Errorf("failed to set ProxyEnable: %w", err)
+	}
+	if err := key.SetStringValue("ProxyServer", proxyServerValue); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to set ProxyServer: %v", err)
+		return fmt.Errorf("failed to set ProxyServer: %w", err)
+	}
+	if err := key.SetStringValue("ProxyOverride", winProxyOverrideValue); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to set ProxyOverride: %v", err)
+		return fmt.Errorf("failed to set ProxyOverride: %w", err)
 	}
 
 	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
@@ -318,8 +349,9 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 }
 
 // StopVPN disables Windows System Proxy and restores direct connection.
+// 全部经注册表 API 直接操作，不再冷启动 powershell 子进程。
 func (v *VPNServiceManager) StopVPN() error {
-	// 整段 "关代理 → 恢复备份" 命令序列由 proxyMu 串行化，且不持有 v.mu。
+	// 整段 "关代理 → 恢复备份" 序列由 proxyMu 串行化，且不持有 v.mu。
 	v.proxyMu.Lock()
 	defer v.proxyMu.Unlock()
 
@@ -334,18 +366,18 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	// 关闭代理开关，并按 StartVPN 前的备份恢复用户原有 ProxyServer / ProxyOverride，
 	// 避免清除手动配置的代理或残留 GoOut 写入的 socks= 地址。
+	// 恢复句柄需 QUERY_VALUE|SET_VALUE（DeleteValue 同样要求 SET_VALUE）。
 	// v.proxyBackup 的读写由 proxyMu 串行保护（不再依赖持有 v.mu）。
-	stmts := []string{
-		fmt.Sprintf("Set-ItemProperty -Path '%s' -Name ProxyEnable -Value 0", winProxyRegPath),
-	}
-	stmts = append(stmts, v.restoreProxyStatements("ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState)...)
-	stmts = append(stmts, v.restoreProxyStatements("ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState)...)
-
-	// 外部命令在不持有 v.mu 的情况下执行（proxyMu 已串行化本序列）。
-	psCmd := strings.Join(stmts, "; ")
-	err := runHiddenCommandRun("powershell", "-Command", psCmd)
+	key, err := openWinProxyKey(registry.QUERY_VALUE | registry.SET_VALUE)
 	if err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to disable system proxy: %v", err)
+		v.emitLog("[Windows-SystemProxy] Failed to open proxy registry key: %v", err)
+	} else {
+		if err := key.SetDWordValue("ProxyEnable", 0); err != nil {
+			v.emitLog("[Windows-SystemProxy] Failed to disable ProxyEnable: %v", err)
+		}
+		v.restoreProxyValue(key, "ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState)
+		v.restoreProxyValue(key, "ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState)
+		key.Close()
 	}
 
 	// 备份已使用完毕即清空（对齐 darwin 侧恢复后置空 proxyBackups）；

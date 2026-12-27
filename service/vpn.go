@@ -134,9 +134,10 @@ type VPNServiceManager struct {
 	mu     sync.Mutex
 	active bool
 
-	// proxyMu 串行化 Windows/darwin 的 StartVPN/StopVPN "外部命令序列"：
-	// 代理设置/恢复的整段外部命令（powershell/networksetup，每步可达 15s）在此锁内执行但**不持有 v.mu**，
-	// 避免长时命令阻塞 IsRunning()/updateStatus() 等 v.mu 上的短临界区。
+	// proxyMu 串行化 Windows/darwin 的 StartVPN/StopVPN "代理设置序列"：
+	// darwin 侧 networksetup 外部命令（每步可达 15s）在此锁内执行但**不持有 v.mu**，
+	// 避免长时命令阻塞 IsRunning()/updateStatus() 等 v.mu 上的短临界区；
+	// Windows 侧已改为注册表 API 直接操作（无子进程），仍共用此锁串行化备份/写入序列。
 	proxyMu sync.Mutex
 
 	starting   bool

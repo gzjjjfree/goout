@@ -48,9 +48,11 @@ func ResolvePath(path string) string {
 		return filepath.Join(dir, "goout.json")
 	}
 	if filepath.IsAbs(path) {
-		// 仅允许执行目录下的文件；否则回退到执行目录下的同名文件
+		// 仅允许执行目录下的文件；否则回退到执行目录下的同名文件。
+		// 逃逸判定必须按路径段匹配（rel == ".." 或以 "../" 开头）：
+		// HasPrefix(rel, "..") 会误杀 "..config" 这类合法的目录/文件名。
 		rel, err := filepath.Rel(dir, path)
-		if err == nil && !strings.HasPrefix(rel, "..") {
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			return path
 		}
 		return filepath.Join(dir, filepath.Base(path))

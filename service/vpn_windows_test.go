@@ -4,9 +4,12 @@
 package service
 
 import (
-	"strings"
+	"errors"
+	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // TestDetectWindowsVersion 断言在 Windows 10/11 上检测到的主版本号必须为 10。
@@ -27,35 +30,92 @@ func TestIsWindows10OrLater(t *testing.T) {
 	}
 }
 
-// TestRestoreProxyStatements 验证 StopVPN 按备份状态生成恢复语句：
-//   - proxyPresent：写回用户原有值，且单引号必须被转义（防 PowerShell 注入）；
+// TestIsStaleGoOutProxy 验证崩溃残留死代理的语法判据：
+// 仅 "socks=" + 环回主机（127.0.0.1/localhost，大小写不敏感）命中；
+// 裸 host:port（旧版回退）、非环回主机、缺端口、其他 scheme 均不命中，
+// 避免误判用户手动的 HTTP 代理。命中后是否真为死代理由 cleanStaleGoOutProxy
+// 的端口活性复查决定（见 TestPortListening）。
+func TestIsStaleGoOutProxy(t *testing.T) {
+	cases := []struct {
+		server string
+		want   bool
+	}{
+		{"socks=127.0.0.1:108080", true},
+		{"socks=localhost:108080", true},
+		{"socks=LOCALHOST:108080", true},
+		{"socks=10.0.0.2:108080", false},
+		{"127.0.0.1:108080", false},
+		{"socks=127.0.0.1", false},
+		{"socks=", false},
+		{"", false},
+		{"http=proxy.example.com:8080", false},
+	}
+	for _, c := range cases {
+		if got := isStaleGoOutProxy(c.server); got != c.want {
+			t.Errorf("isStaleGoOutProxy(%q) = %v, want %v", c.server, got, c.want)
+		}
+	}
+}
+
+// TestPortListening 验证 cleanStaleGoOutProxy 活性复查的基础原语：
+// 有本地监听器的端口必须判定为存活；非法地址返回 false 而不 panic。
+func TestPortListening(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot listen on loopback (restricted environment?): %v", err)
+	}
+	defer ln.Close()
+
+	addr := ln.Addr().String()
+	if !portListening(addr, 2*time.Second) {
+		t.Errorf("portListening(%q) = false, want true for a live listener", addr)
+	}
+	if portListening("127.0.0.1:notaport", 2*time.Second) {
+		t.Errorf("portListening with invalid address = true, want false")
+	}
+}
+
+// TestRestoreProxyValue 在 HKCU 下的临时测试键上验证 StopVPN 的恢复语义：
+//   - proxyPresent：写回用户原有值；
 //   - proxyAbsent：删除该值，避免残留 GoOut 写入的 socks= 地址；
-//   - proxyUnknown：不生成任何语句，保留注册表现状（备份读取失败时不误删用户配置）。
-func TestRestoreProxyStatements(t *testing.T) {
+//   - proxyUnknown：不改动注册表（备份读取失败时不误删用户配置）。
+func TestRestoreProxyValue(t *testing.T) {
 	v := NewVPNServiceManager("10.0.0.2", "10.0.0.1")
 
-	present := v.restoreProxyStatements("ProxyServer", "proxy.example.com:8080", proxyPresent)
-	if len(present) != 1 ||
-		!strings.Contains(present[0], "-Name ProxyServer") ||
-		!strings.Contains(present[0], "Set-ItemProperty") ||
-		!strings.Contains(present[0], "proxy.example.com:8080") {
-		t.Fatalf("proxyPresent statements = %#v, want single Set-ItemProperty restoring the backed-up value", present)
+	const testKeyPath = `Software\GoOutRestoreProxyTest`
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, testKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		t.Skipf("cannot create test registry key (restricted environment?): %v", err)
+	}
+	defer func() {
+		key.Close()
+		registry.DeleteKey(registry.CURRENT_USER, testKeyPath)
+	}()
+
+	// proxyPresent：写回备份的原值。
+	if err := key.SetStringValue("ProxyServer", "old-user-value:8080"); err != nil {
+		t.Fatalf("seed ProxyServer: %v", err)
+	}
+	v.restoreProxyValue(key, "ProxyServer", "restored:1", proxyPresent)
+	got, _, err := key.GetStringValue("ProxyServer")
+	if err != nil || got != "restored:1" {
+		t.Fatalf("ProxyServer after proxyPresent restore = %q (err=%v), want %q", got, err, "restored:1")
 	}
 
-	quoted := v.restoreProxyStatements("ProxyServer", "ho'st:1", proxyPresent)
-	if len(quoted) != 1 || !strings.Contains(quoted[0], "ho''st:1") {
-		t.Fatalf("proxyPresent with quote = %#v, want single quote doubled for PowerShell escaping", quoted)
+	// proxyAbsent：删除该值（GoOut 写入的地址不应残留）。
+	if err := key.SetStringValue("ProxyOverride", "socks=127.0.0.1:1"); err != nil {
+		t.Fatalf("seed ProxyOverride: %v", err)
+	}
+	v.restoreProxyValue(key, "ProxyOverride", "", proxyAbsent)
+	if _, _, err := key.GetStringValue("ProxyOverride"); !errors.Is(err, registry.ErrNotExist) {
+		t.Fatalf("ProxyOverride after proxyAbsent restore: err=%v, want registry.ErrNotExist", err)
 	}
 
-	absent := v.restoreProxyStatements("ProxyOverride", "", proxyAbsent)
-	if len(absent) != 1 ||
-		!strings.Contains(absent[0], "Remove-ItemProperty") ||
-		!strings.Contains(absent[0], "-Name ProxyOverride") {
-		t.Fatalf("proxyAbsent statements = %#v, want Remove-ItemProperty clearing the value GoOut created", absent)
-	}
-
-	if got := v.restoreProxyStatements("ProxyServer", "", proxyUnknown); len(got) != 0 {
-		t.Fatalf("proxyUnknown statements = %#v, want no statement so the registry value is left unchanged", got)
+	// proxyUnknown：保持注册表现状，不做任何写/删。
+	v.restoreProxyValue(key, "ProxyServer", "", proxyUnknown)
+	got, _, err = key.GetStringValue("ProxyServer")
+	if err != nil || got != "restored:1" {
+		t.Fatalf("ProxyServer after proxyUnknown = %q (err=%v), want unchanged %q", got, err, "restored:1")
 	}
 }
 
@@ -80,13 +140,5 @@ func TestBackupWindowsProxySettingsState(t *testing.T) {
 		if item.state == proxyAbsent && item.value != "" {
 			t.Fatalf("%s absent backup carried value %q, want empty string", item.name, item.value)
 		}
-	}
-}
-
-// TestWindowsCmdTimeout 断言 powershell 调用带超时上限：命令已移出 v.mu 临界区，
-// 但仍可能长时间占用 proxyMu，超时兜底避免 UI 按钮长时间处于禁用态。
-func TestWindowsCmdTimeout(t *testing.T) {
-	if windowsCmdTimeout <= 0 || windowsCmdTimeout > 30*time.Second {
-		t.Fatalf("windowsCmdTimeout = %v, want a positive bounded timeout (<= 30s)", windowsCmdTimeout)
 	}
 }

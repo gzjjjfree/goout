@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -125,7 +124,9 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 }
 
 func SetupLogCapture() {
-	logFile, err := os.OpenFile("goout.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	// 日志文件权限 0600：日志可能包含配置摘要、访问记录等敏感信息，
+	// 仅属主可读写，避免同机其他用户读取（配置凭据已在摘要中掩码，双保险）。
+	logFile, err := os.OpenFile("goout.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	var writer io.Writer
 	if err == nil {
 		logFileMu.Lock()
@@ -157,7 +158,8 @@ func rotateLogFile(w *logWriter) {
 	_ = os.Rename(logFileName, logFileName+".1")
 
 	// 重新打开新文件；失败则置 nil，后续写入仅进内存缓存。
-	newFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	// 权限与 SetupLogCapture 一致（0600，仅属主可读写）。
+	newFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		globalLogFile = nil
 		w.file = nil
@@ -271,6 +273,11 @@ func (r *logRing) reset() {
 	r.head = 0
 	r.count = 0
 }
+
+// ErrStartInProgress 表示 V2Ray 核心启动流程正在进行中（并发 check-and-set 的
+// 失败方）。第二个并发 Start 调用立即返回该错误而不等待首个启动完成；调用方可
+// 自行决定稍后重试或放弃。与 service.ErrVPNStarting 的语义一致。
+var ErrStartInProgress = errors.New("v2ray core start already in progress")
 
 // V2rayManager 管理 V2Ray 核心在内存中的生命周期（适配 Android 10+ W^X 安全策略）
 type V2rayManager struct {
@@ -458,18 +465,7 @@ func (m *V2rayManager) ClearLogs() {
 	m.logs.reset()
 }
 
-func formatConfigForLog(cfgBytes []byte) string {
-	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, cfgBytes, "", "  "); err == nil {
-		return pretty.String()
-	}
-	return string(cfgBytes)
-}
-
-// ErrStartInProgress 表示 V2Ray 核心启动流程正在进行中（并发 check-and-set 的
-// 失败方）。第二个并发 Start 调用立即返回该错误而不等待首个启动完成；调用方可
-// 自行决定稍后重试或放弃。与 service.ErrVPNStarting 的语义一致。
-var ErrStartInProgress = errors.New("v2ray core start already in progress")
+// V2rayManager 管理 V2Ray 核心在内存中的生命周期（适配 Android 10+ W^X 安全策略）
 
 // Start 在内存中启动 V2Ray 实例（带 Panic Recovery、并发保护与完整配置输出）。
 //
@@ -539,10 +535,11 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 
 	effectiveConfig := ensureV2rayLogEnabled(configJSON)
 
-	// 在启动 V2Ray 核心时将完整配置输出到日志栏。
-	// 静默运行时跳过 formatConfigForLog（JSON 序列化开销）与字符串拼接。
+	// 在启动 V2Ray 核心时将配置摘要输出到日志栏（凭据字段一律掩码，
+	// 见 logredact.go；完整配置明文不入日志，防止 goout.log 泄露 UUID/密码）。
+	// 静默运行时跳过摘要生成（JSON 解析开销）与字符串拼接。
 	if logEnabled.Load() {
-		m.emitLog("=== V2Ray Config 开始 ===\n" + formatConfigForLog(effectiveConfig) + "\n=== V2Ray Config 结束 ===")
+		m.emitLog("=== V2Ray Config 摘要 === " + summarizeConfigForLog(effectiveConfig))
 	}
 	m.emitLog("Starting V2Ray core in-memory instance...")
 

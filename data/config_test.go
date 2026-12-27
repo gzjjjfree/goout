@@ -8,6 +8,35 @@ import (
 	"testing"
 )
 
+// TestResolvePath 验证 ResolvePath 的执行目录归一与逃逸防护：
+// 目录内绝对路径原样返回（含 "..config" 这类合法路径，不得被误判为逃逸），
+// 逃逸目录的绝对路径回退到执行目录下的同名文件。
+func TestResolvePath(t *testing.T) {
+	dir := getTargetDir()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty defaults to goout.json", "", filepath.Join(dir, "goout.json")},
+		{"relative plain", "a.json", filepath.Join(dir, "a.json")},
+		{"relative nested", filepath.Join("sub", "a.json"), filepath.Join(dir, "sub", "a.json")},
+		{"abs inside dir", filepath.Join(dir, "x.json"), filepath.Join(dir, "x.json")},
+		// 回归：旧实现 HasPrefix(rel, "..") 会把 "..config" 误判为逃逸。
+		{"abs dotdot-config name", filepath.Join(dir, "..config"), filepath.Join(dir, "..config")},
+		{"abs dotdot-config nested", filepath.Join(dir, "..config", "a.json"), filepath.Join(dir, "..config", "a.json")},
+		// 逃逸防护：父目录文件必须回退到执行目录下的同名文件。
+		{"abs outside parent", filepath.Join(dir, "..", "evil.json"), filepath.Join(dir, "evil.json")},
+		{"abs outside deep", filepath.Join(dir, "..", "sub", "evil.json"), filepath.Join(dir, "evil.json")},
+	}
+	for _, c := range cases {
+		if got := ResolvePath(c.in); got != c.want {
+			t.Errorf("%s: ResolvePath(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
 func TestConfigSaveAndLoad(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "goout-test-*")
 	if err != nil {

@@ -1065,7 +1065,12 @@ func notifyServiceDestroyed(env uintptr) {
 	emitLog("[Android-VPN] Java VpnService destroyed, syncing Go side (clearing activeVPN + stopping tun2socks)")
 
 	// 停止 tun2socks 引擎，释放过期 TUN fd。
-	jni.StopTun2Socks()
+	// 本函数由 Java onDestroy/onTaskRemoved 经 JNI 调入，engine.Stop() 可能耗时
+	// （gVisor netstack 关闭），同步执行会阻塞 Java 主线程并有 ANR 风险，
+	// 故移入 goroutine（与 updateAndroidFD/readopt 的做法一致）。
+	// 竞态说明：若新 Service 实例随后经 updateAndroidFD 启动新引擎，其内部
+	// 会先 StopTun2Socks 再启动，天然覆盖此处异步停止的时序。
+	go jni.StopTun2Socks()
 }
 
 // StopVPN 停止 tun2socks，并让 Android 宿主回收 TUN 接口。
