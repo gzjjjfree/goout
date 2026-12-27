@@ -1,0 +1,272 @@
+// ui/cfscanner.go
+// 「自定义线路」功能：cf-scanner 优选 IP 的配置弹窗、扫描执行器与日志适配器。
+// 交互编排（弹窗触发、UI 锁定、结果回退）在 dashboard.go 的线路选择回调中完成，
+// 本文件只提供可复用的弹窗构造、默认值推导与扫描流程封装。
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
+	cfsscanner "github.com/gzjjjfree/cf-scanner/v2/scanner"
+	cfscutils "github.com/gzjjjfree/cf-scanner/v2/utils"
+	"github.com/gzjjjfree/goout/data"
+	"github.com/schollz/progressbar/v3"
+)
+
+// cfScanParams 是 cf-scanner 优选 IP 的用户可配置参数集（弹窗字段的一一对应）。
+type cfScanParams struct {
+	TestAddr   string  // 测试地址（SNI 域名/测速下载链接）
+	Latency    int     // 延时阈值（ms）
+	IPv4       bool    // 是否扫描 IPv4 列表
+	IPv6       bool    // 是否扫描 IPv6 列表
+	KeepNum    int     // 保留数（最终结果保留数量）
+	PerSegment int     // 每 IP 段筛选数（抽样数）
+	Speed      float64 // 最低下载速度（MB/s）
+	WsPath     string  // WS 路径（深度测速阶段的 WS 可用性检查）
+}
+
+// defaultCFScanParams 从当前 V2Ray 配置的出站推导弹窗默认值：
+// 测试地址默认「出站 ServerName + /speedtest.zip」（ServerName 为空时回退
+// cf-scanner 内置默认测速地址）；ws 路径默认取出站 wsSettings.path。
+func defaultCFScanParams(cfg *data.Config) cfScanParams {
+	serverName, wsPath := "", ""
+	if _, configBytes, _, err := resolveSharedV2RayConfig(cfg); err == nil {
+		if vcfg, perr := ParseV2RayConfig(configBytes); perr == nil {
+			for _, ob := range vcfg.Outbounds {
+				if ob == nil || ob.StreamSettings == nil {
+					continue
+				}
+				if serverName == "" && ob.StreamSettings.TLS != nil {
+					serverName = strings.TrimSpace(ob.StreamSettings.TLS.ServerName)
+				}
+				if wsPath == "" && ob.StreamSettings.WS != nil {
+					wsPath = strings.TrimSpace(ob.StreamSettings.WS.Path)
+				}
+			}
+		}
+	}
+	testAddr := cfsscanner.DefaultSniDomain
+	if serverName != "" {
+		testAddr = serverName + "/speedtest.zip"
+	}
+	return cfScanParams{
+		TestAddr:   testAddr,
+		Latency:    800,
+		IPv4:       true,
+		IPv6:       true,
+		KeepNum:    3,
+		PerSegment: 500,
+		Speed:      2,
+		WsPath:     wsPath,
+	}
+}
+
+// showCustomLineDialog 显示「运行 cf-scanner 优选 IP」配置弹窗。
+// done 回调在 UI 线程执行：ok=true 表示用户点击确认（p 为解析后的参数），
+// ok=false 表示取消（p 无意义）。数值字段的合法性由 FormItem 校验拦截，
+// 校验不通过时确认按钮被禁用，回调不会收到非法值。
+func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p cfScanParams)) {
+	addrEntry := widget.NewEntry()
+	addrEntry.SetText(def.TestAddr)
+
+	latencyEntry := widget.NewEntry()
+	latencyEntry.SetText(strconv.Itoa(def.Latency))
+	latencyEntry.Validator = validatePositiveIntEntry("延时")
+
+	keepEntry := widget.NewEntry()
+	keepEntry.SetText(strconv.Itoa(def.KeepNum))
+	keepEntry.Validator = validatePositiveIntEntry("保留数")
+
+	perSegEntry := widget.NewEntry()
+	perSegEntry.SetText(strconv.Itoa(def.PerSegment))
+	perSegEntry.Validator = validatePositiveIntEntry("每IP段筛选数")
+
+	speedEntry := widget.NewEntry()
+	speedEntry.SetText(strconv.FormatFloat(def.Speed, 'f', -1, 64))
+	speedEntry.Validator = validatePositiveFloatEntry("下载速度")
+
+	wsEntry := widget.NewEntry()
+	wsEntry.SetText(def.WsPath)
+
+	ipv4Check := widget.NewCheck("IPV4", nil)
+	ipv4Check.SetChecked(def.IPv4)
+	ipv6Check := widget.NewCheck("IPV6", nil)
+	ipv6Check.SetChecked(def.IPv6)
+
+	items := []*widget.FormItem{
+		{Text: "测试地址", Widget: addrEntry},
+		{Text: "延时 (ms)", Widget: latencyEntry},
+		{Text: "IP版本", Widget: container.NewHBox(ipv4Check, ipv6Check)},
+		{Text: "保留数", Widget: keepEntry},
+		{Text: "每IP段筛选数", Widget: perSegEntry},
+		{Text: "下载速度 (MB/s)", Widget: speedEntry},
+		{Text: "ws路径", Widget: wsEntry},
+	}
+
+	dialog.ShowForm("运行 cf-scanner 优选 IP", "确认", "取消", items, func(ok bool) {
+		if !ok {
+			done(false, cfScanParams{})
+			return
+		}
+		latency, _ := strconv.Atoi(strings.TrimSpace(latencyEntry.Text))
+		keep, _ := strconv.Atoi(strings.TrimSpace(keepEntry.Text))
+		perSeg, _ := strconv.Atoi(strings.TrimSpace(perSegEntry.Text))
+		speed, _ := strconv.ParseFloat(strings.TrimSpace(speedEntry.Text), 64)
+		done(true, cfScanParams{
+			TestAddr:   strings.TrimSpace(addrEntry.Text),
+			Latency:    latency,
+			IPv4:       ipv4Check.Checked,
+			IPv6:       ipv6Check.Checked,
+			KeepNum:    keep,
+			PerSegment: perSeg,
+			Speed:      speed,
+			WsPath:     strings.TrimSpace(wsEntry.Text),
+		})
+	}, w)
+}
+
+func validatePositiveIntEntry(name string) func(string) error {
+	return func(s string) error {
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%s必须为正整数", name)
+		}
+		return nil
+	}
+}
+
+func validatePositiveFloatEntry(name string) func(string) error {
+	return func(s string) error {
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%s必须为正数", name)
+		}
+		return nil
+	}
+}
+
+// cfScanLogger 把 dashboard 日志管线适配为 cf-scanner 的 Logger / ProgressLogger 接口。
+// cf-scanner 的进度条经 io.Writer 输出渲染片段（无换行、含 \r 控制字符），
+// 而真实日志消息均以 \n 结尾；这里只转发以换行结束的完整行、丢弃进度条片段，
+// 避免 UI 日志框被进度条渲染垃圾污染。
+type cfScanLogger struct {
+	mu  sync.Mutex
+	buf strings.Builder
+	on  func(string)
+}
+
+// WriteLog 实现 cf-scanner 的日志接口：按换行切行后逐行转发。
+func (l *cfScanLogger) WriteLog(msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf.WriteString(msg)
+	for {
+		s := l.buf.String()
+		i := strings.IndexByte(s, '\n')
+		if i < 0 {
+			return
+		}
+		line := strings.TrimRight(s[:i], "\r")
+		l.buf.Reset()
+		l.buf.WriteString(s[i+1:])
+		if line != "" && l.on != nil {
+			l.on(line)
+		}
+	}
+}
+
+// GetTheme 实现 scanner.ProgressUI：纯文本进度条主题（UI 日志框不渲染 ANSI）。
+func (l *cfScanLogger) GetTheme() progressbar.Theme {
+	return progressbar.Theme{
+		Saucer:        "=",
+		SaucerHead:    ">",
+		SaucerPadding: " ",
+		BarStart:      "[",
+		BarEnd:        "]",
+	}
+}
+
+// GetColorCodes 实现 scanner.ProgressUI：UI 日志框不渲染 ANSI 颜色码。
+func (l *cfScanLogger) GetColorCodes() bool { return false }
+
+// runCustomLineScan 按用户参数执行 cf-scanner 优选 IP 完整流程：
+// IP 列表解析（文件缺失时自动下载 Cloudflare 官方列表）→ 连通性/延时扫描 →
+// 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入 result/result.json
+// （v5-result 核心启动时读取的 IP 池文件，CWD 已由 SetupV2rayHome 切到可写目录）。
+// 返回优选到的 IP 列表；未优选到任何可用 IP 时返回 (nil, nil)。
+func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string)) ([]string, error) {
+	if !p.IPv4 && !p.IPv6 {
+		return nil, errors.New("请至少勾选一个 IP 版本（IPV4/IPV6）")
+	}
+	conf := cfsscanner.ScanConfig{
+		NThreads:   100,
+		MaxLatency: int64(p.Latency),
+		FinalCount: p.KeepNum,
+		MinSpeed:   p.Speed,
+		TestNum:    p.PerSegment,
+		FilePath:   "ip.txt",
+		SniDomain:  p.TestAddr,
+		WsConnect:  p.WsPath,
+		OutPrefix:  "result/result",
+	}
+	if p.IPv6 {
+		conf.IPv6FilePath = "ips-v6.txt"
+	}
+	logger := &cfScanLogger{on: onLog}
+	// Check() 钳制非法参数并返回告警：告警转发到 UI 日志框，避免参数被静默修改。
+	for _, warn := range conf.Check() {
+		onLog(strings.TrimRight(warn, "\n"))
+	}
+
+	var ipGroups [][]string
+	var total int
+	if p.IPv4 {
+		groups, count, err := cfscutils.ParseIP(ctx, conf.FilePath, conf.TestNum, "", "", logger)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IPv4 列表失败: %w", err)
+		}
+		ipGroups = append(ipGroups, groups...)
+		total += count
+	}
+	if p.IPv6 {
+		groups, count, err := cfscutils.ParseIP6(ctx, conf.IPv6FilePath, conf.TestNum, "", "", logger)
+		if err != nil {
+			return nil, fmt.Errorf("解析 IPv6 列表失败: %w", err)
+		}
+		ipGroups = append(ipGroups, groups...)
+		total += count
+	}
+	if total <= 0 {
+		return nil, errors.New("没有可扫描的 IP（列表为空或条目全部无效）")
+	}
+
+	results, err := cfsscanner.RunScanPool(ctx, conf, ipGroups, total, logger)
+	if err != nil {
+		return nil, err
+	}
+	sorted := cfsscanner.RunDeepTest(ctx, conf, conf.FinalCount, results, logger)
+	if len(sorted) == 0 {
+		return nil, nil
+	}
+	if err := cfscutils.SaveToCSV(conf.OutPrefix+".csv", sorted); err != nil {
+		log.Printf("[CustomLine] 保存 CSV 失败: %v", err)
+	}
+	if err := cfscutils.SaveToJSON(conf.OutPrefix+".json", sorted); err != nil {
+		return nil, fmt.Errorf("写入优选结果 result/result.json 失败: %w", err)
+	}
+	ips := make([]string, 0, len(sorted))
+	for _, r := range sorted {
+		ips = append(ips, r.IP)
+	}
+	return ips, nil
+}

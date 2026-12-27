@@ -2,6 +2,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -396,7 +397,21 @@ func SetupDashboard(w fyne.Window) {
 	var vpnBtn *widget.Button
 	var configBtn *widget.Button
 
+	// customLineScanning 标记「自定义线路」cf-scanner 优选进行中：
+	// 扫描期间 updateStatus 直接返回，不恢复按钮状态，防止异步状态回调
+	// （VPN 状态变化等）在扫描中途解锁 UI，造成并发操作。
+	var customLineScanning atomic.Bool
+
+	// setControlsEnabled 在优选扫描期间统一锁定/解锁仪表盘控件。
+	// 具体实现在 themeSelect 创建后赋值（需要引用它）；lineSelect 的
+	// OnChanged 闭包在用户交互时才执行，届时变量已完成赋值。
+	var setControlsEnabled func(bool)
+
 	updateStatus := func() {
+		if customLineScanning.Load() {
+			// 优选扫描进行中：UI 已锁定，跳过状态刷新避免中途解锁。
+			return
+		}
 		if v2rayBtn == nil || vpnBtn == nil {
 			return
 		}
@@ -662,7 +677,24 @@ func SetupDashboard(w fyne.Window) {
 	// 此时不应执行切换逻辑、更不应弹窗提示。只有用户主动切换线路时才弹窗。
 	lineSelectReady := false
 
-	lineSelect := widget.NewSelect([]string{"移动线路", "联通线路"}, func(s string) {
+	// lineReverting 守护「回退选择」路径：用户取消自定义线路弹窗或优选失败时，
+	// 用 SetSelected 回退到旧线路；此时 OnChanged 只同步镜像、不写盘不弹窗，
+	// 避免把回退动作误当成一次真实的线路切换。
+	var lineReverting bool
+
+	// lineSelect 先声明后赋值：revertLineSelection 闭包需要引用它，
+	// 而该闭包定义在 NewSelect 之前（Go 闭包只能引用词法作用域内已声明的变量）。
+	var lineSelect *widget.Select
+
+	// revertLineSelection 把下拉框回退到 prev 线路（不触发切换副作用）。
+	// 只能在 UI 线程调用（弹窗回调与 fyne.Do 内均满足）。
+	revertLineSelection := func(prev string) {
+		lineReverting = true
+		lineSelect.SetSelected(prev)
+		lineReverting = false
+	}
+
+	lineSelect = widget.NewSelect([]string{"移动线路", "联通线路", data.CustomLineSelection}, func(s string) {
 		if s == "" {
 			return
 		}
@@ -672,10 +704,73 @@ func SetupDashboard(w fyne.Window) {
 			cfg.LineSelection = s
 			return
 		}
+		if lineReverting {
+			// 回退选择（取消/优选失败回退）：仅同步镜像，不写盘、不弹窗。
+			cfg.LineSelection = s
+			return
+		}
 		if s == cfg.LineSelection {
 			// 选择的线路与当前一致，无需切换，也不弹窗。
 			return
 		}
+
+		// ---- 自定义线路：弹出 cf-scanner 优选配置，确认后后台扫描 ----
+		if s == data.CustomLineSelection {
+			prev := cfg.LineSelection
+			def := defaultCFScanParams(cfg)
+			showCustomLineDialog(w, def, func(ok bool, p cfScanParams) {
+				if !ok {
+					// 取消：回退到旧线路，不写盘。
+					revertLineSelection(prev)
+					return
+				}
+				// 确认：锁定 UI，后台执行优选扫描。
+				customLineScanning.Store(true)
+				setControlsEnabled(false)
+				onLog("开始执行 cf-scanner 优选 IP（自定义线路）...")
+				go func() {
+					ips, scanErr := runCustomLineScan(context.Background(), p, onLog)
+					fyne.Do(func() {
+						customLineScanning.Store(false)
+						if scanErr != nil {
+							onLog(fmt.Sprintf("自定义线路优选失败: %v", scanErr))
+							dialog.ShowError(fmt.Errorf("cf-scanner 优选 IP 失败：%w", scanErr), w)
+							revertLineSelection(prev)
+							setControlsEnabled(true)
+							return
+						}
+						if len(ips) == 0 {
+							onLog("自定义线路优选结束，但没有 IP 通过测试。")
+							dialog.ShowError(errors.New("没有 IP 通过连通性/延迟测试，请调整参数后重试"), w)
+							revertLineSelection(prev)
+							setControlsEnabled(true)
+							return
+						}
+						// 优选成功：保留「自定义线路」。result/result.json 已由
+						// 扫描流程写入（SaveToJSON），SetLineSelectionAndWriteResult
+						// 对自定义线路为空操作（data 层守卫），不会用模板覆盖。
+						onLog(fmt.Sprintf("自定义线路优选完成，保留 %d 个 IP: %s", len(ips), strings.Join(ips, ", ")))
+						cfg.LineSelection = data.CustomLineSelection
+						configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
+						cfg.V2RayConfigPath = configPath
+						if wErr := writeGooutLineSelection(configPath, data.CustomLineSelection); wErr != nil {
+							log.Printf("[CustomLine] 写入 line_selection 失败 err=%v", wErr)
+							dialog.ShowError(fmt.Errorf("写入 line_selection 失败：%w", wErr), w)
+						}
+						if sErr := data.SaveConfig("config_save.json", cfg); sErr != nil {
+							log.Printf("[CustomLine] 保存 config_save.json 失败 err=%v", sErr)
+						}
+						if rErr := data.SetLineSelectionAndWriteResult(data.CustomLineSelection); rErr != nil {
+							log.Printf("[CustomLine] 写入 result.json 失败 err=%v", rErr)
+						}
+						setControlsEnabled(true)
+						dialog.ShowInformation("提示", "已切换线路为「自定义线路」，必须重启 v2ray 才能生效！", w)
+					})
+				}()
+			})
+			return
+		}
+
 		cfg.LineSelection = s
 		configPath := data.ResolvePath(strings.TrimSpace(cfg.V2RayConfigPath))
 		cfg.V2RayConfigPath = configPath
@@ -702,9 +797,10 @@ func SetupDashboard(w fyne.Window) {
 		}
 		dialog.ShowInformation("提示", "已切换线路为「"+s+"」，必须重启 v2ray 才能生效！", w)
 	})
-	if cfg.LineSelection == "联通线路" {
-		lineSelect.SetSelected("联通线路")
-	} else {
+	switch cfg.LineSelection {
+	case "联通线路", data.CustomLineSelection:
+		lineSelect.SetSelected(cfg.LineSelection)
+	default:
 		lineSelect.SetSelected("移动线路")
 	}
 	// 初始化完成后才允许切换逻辑与弹窗提示生效。
@@ -740,6 +836,25 @@ func SetupDashboard(w fyne.Window) {
 		themeSelect.SetSelected("深暗")
 	} else {
 		themeSelect.SetSelected("明亮")
+	}
+
+	// setControlsEnabled 的实现：锁定/解锁仪表盘全部交互控件。
+	// 解锁时按钮状态统一交给 updateStatus 按真实运行状态恢复
+	// （v2rayBtn/vpnBtn/configBtn 的启停取决于核心与 VPN 的运行状态）。
+	setControlsEnabled = func(enabled bool) {
+		if enabled {
+			lineSelect.Enable()
+			silentCheck.Enable()
+			themeSelect.Enable()
+			updateStatus()
+		} else {
+			lineSelect.Disable()
+			silentCheck.Disable()
+			themeSelect.Disable()
+			v2rayBtn.Disable()
+			vpnBtn.Disable()
+			configBtn.Disable()
+		}
 	}
 
 	// ---- 视觉重构：卡片化布局（仅改结构，不动业务逻辑）----

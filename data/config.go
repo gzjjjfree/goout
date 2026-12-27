@@ -226,7 +226,17 @@ func EnsureResultJSON() {
 	_ = SetLineSelectionAndWriteResult(lineSelection)
 }
 
+// CustomLineSelection 是线路选择中「自定义线路」选项的标识值。
+// 该线路的 result/result.json 由 cf-scanner 优选结果写入（见 ui/cfscanner.go），
+// 不属于任何内嵌模板：SetLineSelectionAndWriteResult 对它跳过覆写，
+// 避免重启/切换线路时把已优选的 IP 池冲掉。
+const CustomLineSelection = "自定义线路"
+
 func SetLineSelectionAndWriteResult(lineSelection string) error {
+	if lineSelection == CustomLineSelection {
+		// 自定义线路：保留 cf-scanner 优选写入的 result/result.json，不用内嵌模板覆盖。
+		return nil
+	}
 	targetDir := getTargetDir()
 	resultDir := filepath.Join(targetDir, "result")
 	if err := os.MkdirAll(resultDir, 0755); err != nil {
