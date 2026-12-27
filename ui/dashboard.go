@@ -201,7 +201,7 @@ func resolveSharedV2RayConfig(cfg *data.Config) (string, []byte, int, error) {
 			}
 			defaultBytes := data.GetDefaultConfigBytes()
 			if writeErr := data.WriteFileAtomic(configPath, defaultBytes); writeErr != nil {
-				return configPath, nil, cfg.SocksPort, err
+				return configPath, nil, cfg.SocksPort, fmt.Errorf("写入默认配置文件失败 %s：%w", configPath, writeErr)
 			}
 			configBytes, err = os.ReadFile(configPath)
 			if err != nil {
@@ -528,7 +528,10 @@ func SetupDashboard(w fyne.Window) {
 	vpnMgr.SetOnStateChange(func() {
 		if platform.stopCoreBeforeVpnStop && !vpnMgr.IsRunning() && v2rayMgr.IsRunning() {
 			log.Printf("[Dashboard] VPN stopped externally while core running; stopping V2Ray core to keep state consistent")
-			_ = v2rayMgr.Stop()
+			if err := v2rayMgr.Stop(); err != nil {
+				// 停止失败/超时：核心状态不确定，记录日志供排查（此回调无 UI 上下文）。
+				log.Printf("[Dashboard] V2Ray core stop after external VPN stop failed or state uncertain: %v", err)
+			}
 		}
 		fyne.Do(func() {
 			updateStatus()
@@ -582,7 +585,16 @@ func SetupDashboard(w fyne.Window) {
 				fyne.Do(func() {
 					statusLabel.SetText("状态: V2Ray 停止中...")
 				})
-				_ = v2rayMgr.Stop()
+				if err := v2rayMgr.Stop(); err != nil {
+					// Close 失败或等待超时：核心可能仍在后台关闭，停止状态不确定。
+					// 明确提示用户，不得误报"已停止"。
+					log.Printf("[Dashboard] V2Ray core stop failed or state uncertain: %v", err)
+					fyne.Do(func() {
+						dialog.ShowError(fmt.Errorf("停止状态不确定：停止 V2Ray 核心时出现问题：%v\n核心可能仍在后台关闭，请确认其已完全退出后再重试启动。", err), w)
+					})
+					return
+				}
+				flushLogsToUI(true)
 				log.Printf("[Dashboard] V2Ray core stopped.")
 			}
 		}()
@@ -670,10 +682,26 @@ func SetupDashboard(w fyne.Window) {
 				// 平台策略：Android 关闭 VPN 前先强制关闭 v2ray，确保核心不会在 VPN 已停止后继续运行
 				if platform.stopCoreBeforeVpnStop && v2rayMgr.IsRunning() {
 					log.Printf("[Dashboard] Android: stopping V2Ray before VPN stop")
-					_ = v2rayMgr.Stop()
-					log.Printf("[Dashboard] V2Ray core stopped (forced before VPN stop).")
+					if err := v2rayMgr.Stop(); err != nil {
+						// 核心停止失败/超时：状态不确定，提示用户但不阻断 VPN 停止流程
+						//（阻断会让 VPN 残留运行，风险更高）。
+						log.Printf("[Dashboard] V2Ray core stop before VPN stop failed or state uncertain: %v", err)
+						fyne.Do(func() {
+							dialog.ShowError(fmt.Errorf("停止状态不确定：停止 V2Ray 核心时出现问题：%v\n核心可能仍在后台关闭。", err), w)
+						})
+					} else {
+						log.Printf("[Dashboard] V2Ray core stopped (forced before VPN stop).")
+					}
 				}
-				_ = vpnMgr.StopVPN()
+				if err := vpnMgr.StopVPN(); err != nil {
+					// 注册表恢复失败：StopVPN 保持 active=true 并保留备份，
+					// 用户可重试停止；此处提示错误，不误报"已停止"。
+					log.Printf("[Dashboard] VPN stop failed: %v", err)
+					fyne.Do(func() {
+						dialog.ShowError(err, w)
+					})
+					return
+				}
 				log.Printf("[Dashboard] VPN stopped.")
 			}
 		}()

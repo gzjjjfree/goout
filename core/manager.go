@@ -51,7 +51,22 @@ var (
 	// 否则进入 earlyLogs 缓冲。消除 globalManager 赋值与 earlyLogs 消费之间的
 	// 时序窗口（避免日志在 manager 初始化完成后仍被错误缓冲）。
 	managerReady atomic.Bool
+
+	// globalLogWriter 指向 SetupLogCapture 创建的 logWriter 实例，
+	// 供 LogFileWriteError 查询当前日志文件写入失败状态。
+	globalLogWriter *logWriter
 )
+
+// logErrOutput 是日志文件写入失败告警的输出目标。它在包初始化时捕获原始
+// os.Stderr——不能在告警时再读 os.Stderr：InstallStdioCapture 会把 os.Stderr
+// 重定向到管道，向其写入会经 drainPipe 回流进 logWriter，形成自激循环。
+// 声明为 var 便于测试注入。
+var logErrOutput io.Writer = os.Stderr
+
+// logWriteWarnInterval 是两次日志文件写入失败告警（stderr + UI 日志栏）之间的
+// 最小间隔。限速防止磁盘持续不可用（写满、只读、fd 失效）时日志风暴淹没告警
+// 通道；失败状态本身（次数/最近错误）每次失败都会记录，不受限速影响。
+const logWriteWarnInterval = 30 * time.Second
 
 // SetLogEnabled 设置全局日志开关。切换后立即生效，无需重启。
 // 同时同步到 service / jni 包内部副本，避免 service → core、jni → core 的循环导入。
@@ -75,6 +90,18 @@ type logWriter struct {
 	// SetupLogCapture 用一次性 Stat 初始化（计入历史文件内容），
 	// rotateLogFile 成功后归零（新文件从零开始）。
 	size int64
+
+	// writeErrCount / lastWriteErr / lastWarnAt 记录日志文件写入失败状态，
+	// 由 mu 保护。writeErrCount 为累计失败次数，首次成功写入即清零（表示
+	// 当前健康状态而非历史）；lastWarnAt 用于告警限速（logWriteWarnInterval）。
+	//
+	// 性能备注：文件写入目前为同步写（持 mu，阻塞产生日志的线程）。若确认
+	// 存在高日志量或慢盘造成的性能压力，可考虑改为有界缓冲异步写入（队列满
+	// 时丢弃最旧条目，绝不阻塞生产者）——在确认压力之前不引入队列复杂度与
+	// 丢日志语义。
+	writeErrCount int64
+	lastWriteErr  error
+	lastWarnAt    time.Time
 }
 
 func (w *logWriter) Write(p []byte) (n int, err error) {
@@ -88,46 +115,100 @@ func (w *logWriter) Write(p []byte) (n int, err error) {
 	defer w.mu.Unlock()
 
 	if w.file != nil {
-		_, _ = w.file.Write(p)
-		w.size += int64(len(p))
-		// 轮转检查：累计字节超限才触发一次（goout.log → goout.log.1），
-		// 仅靠内存计数、无每行 Stat；rotateLogFile 内与 CloseLog 共用
-		// logFileMu，互斥安全。
-		if w.size >= maxLogFileSize {
-			rotateLogFile(w)
+		if _, werr := w.file.Write(p); werr != nil {
+			// 写入失败不再静默忽略：记录失败状态并发出限速告警
+			//（stderr + UI 日志栏），使磁盘写失败对用户可见。
+			// 失败字节不计入 size（未真正写入），避免轮转计数虚高。
+			w.noteWriteErr(werr)
+		} else {
+			w.size += int64(len(p))
+			// 轮转检查：累计字节超限才触发一次（goout.log → goout.log.1），
+			// 仅靠内存计数、无每行 Stat；rotateLogFile 内与 CloseLog 共用
+			// logFileMu，互斥安全。
+			if w.size >= maxLogFileSize {
+				rotateLogFile(w)
+			}
+			// 首次成功写入即清除失败状态：LogFileWriteError 反映当前
+			// 健康状态而非累计历史。
+			w.writeErrCount = 0
+			w.lastWriteErr = nil
 		}
 	}
 
 	line := string(p)
 	trimmed := strings.TrimSpace(line)
 	if trimmed != "" {
-		// 优先检查 managerReady：若 manager 已就绪，直接走 addLog 路径，
-		// 避免进入 earlyLogs 缓冲（消除时序窗口）。
-		if managerReady.Load() {
-			globalManager.addLog("%s", trimmed)
-			return len(p), nil
-		}
-		earlyMu.Lock()
-		// 双重检查：获取锁后再次确认 managerReady，防止在加锁期间 manager 完成初始化。
-		if managerReady.Load() {
-			earlyMu.Unlock()
-			globalManager.addLog("%s", trimmed)
-			return len(p), nil
-		}
-		// 环形缓冲原位覆写：零拷贝、无底层数组扩容，最旧条目被顶替即释放；
-		// 与 GetManager 消费路径共用 earlyMu，互斥安全。
-		earlyLogs.push(trimmed, earlyLogLimit)
-		earlyMu.Unlock()
+		dispatchLogLine(trimmed)
 	}
 
 	return len(p), nil
+}
+
+// dispatchLogLine 把一条日志送入 manager 内存缓存与 UI 回调。manager 已就绪时
+// 直接走 addLog；否则进入 earlyLogs 缓冲（双重检查防止加锁期间 manager 完成
+// 初始化的时序窗口）。日志行与写入失败告警共用此分发路径。
+func dispatchLogLine(line string) {
+	// 优先检查 managerReady：若 manager 已就绪，直接走 addLog 路径，
+	// 避免进入 earlyLogs 缓冲（消除时序窗口）。
+	if managerReady.Load() {
+		globalManager.addLog("%s", line)
+		return
+	}
+	earlyMu.Lock()
+	// 双重检查：获取锁后再次确认 managerReady，防止在加锁期间 manager 完成初始化。
+	if managerReady.Load() {
+		earlyMu.Unlock()
+		globalManager.addLog("%s", line)
+		return
+	}
+	// 环形缓冲原位覆写：零拷贝、无底层数组扩容，最旧条目被顶替即释放；
+	// 与 GetManager 消费路径共用 earlyMu，互斥安全。
+	earlyLogs.push(line, earlyLogLimit)
+	earlyMu.Unlock()
+}
+
+// noteWriteErr 记录一次日志文件写入失败并发出限速告警。调用方必须持有 w.mu。
+// 告警走两个通道：
+//  1. logErrOutput（进程启动时捕获的原始 stderr）：终端 / Android logcat
+//     场景可见；不能用 os.Stderr——它已被 InstallStdioCapture 重定向到管道，
+//     向其写入会经 drainPipe 回流进 logWriter 形成自激循环。
+//  2. UI 日志栏：经 dispatchLogLine 走与普通日志相同的分发路径（addLog /
+//     earlyLogs），GUI 用户也能看到失败原因。addLog 只写内存环形缓冲并推送
+//     UI 回调，不再经过 logWriter，不会递归。
+//
+// 告警限速：每 logWriteWarnInterval 至多告警一次，防止磁盘持续不可用时
+// 日志风暴淹没告警通道；失败状态（次数/最近错误）每次失败都会记录。
+func (w *logWriter) noteWriteErr(err error) {
+	w.writeErrCount++
+	w.lastWriteErr = err
+
+	if time.Since(w.lastWarnAt) < logWriteWarnInterval {
+		return
+	}
+	w.lastWarnAt = time.Now()
+
+	msg := fmt.Sprintf("[日志] 日志文件写入失败（累计 %d 次，最近错误：%v）", w.writeErrCount, err)
+	fmt.Fprintf(logErrOutput, "[GoOut] %s\n", msg)
+	dispatchLogLine(msg)
+}
+
+// LogFileWriteError 返回当前日志文件写入失败状态：累计失败次数与最近一次错误。
+// 未发生失败或日志写入器未初始化时返回 (0, nil)。失败状态在首次成功写入后
+// 清除，因此返回值表示当前健康状态而非累计历史。供 UI / 诊断查询。
+func LogFileWriteError() (count int64, lastErr error) {
+	if globalLogWriter == nil {
+		return 0, nil
+	}
+	globalLogWriter.mu.Lock()
+	defer globalLogWriter.mu.Unlock()
+	return globalLogWriter.writeErrCount, globalLogWriter.lastWriteErr
 }
 
 func SetupLogCapture() {
 	// 日志文件权限 0600：日志可能包含配置摘要、访问记录等敏感信息，
 	// 仅属主可读写，避免同机其他用户读取（配置凭据已在摘要中掩码，双保险）。
 	logFile, err := os.OpenFile("goout.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	var writer io.Writer
+	var writer *logWriter
 	if err == nil {
 		logFileMu.Lock()
 		globalLogFile = logFile
@@ -138,6 +219,8 @@ func SetupLogCapture() {
 	} else {
 		writer = &logWriter{file: nil}
 	}
+	// 记录全局写入器引用，供 LogFileWriteError 查询写入失败状态。
+	globalLogWriter = writer
 	log.SetOutput(writer)
 }
 
@@ -278,6 +361,10 @@ func (r *logRing) reset() {
 // 失败方）。第二个并发 Start 调用立即返回该错误而不等待首个启动完成；调用方可
 // 自行决定稍后重试或放弃。与 service.ErrVPNStarting 的语义一致。
 var ErrStartInProgress = errors.New("v2ray core start already in progress")
+
+// ErrStopTimeout 表示 Stop 等待核心关闭超时（10 秒）。核心可能仍在后台关闭，
+// 停止状态不确定：调用方不得据此认定"已完全停止"，应向用户明确提示。
+var ErrStopTimeout = errors.New("v2ray core close timed out; stop state uncertain")
 
 // V2rayManager 管理 V2Ray 核心在内存中的生命周期（适配 Android 10+ W^X 安全策略）
 type V2rayManager struct {
@@ -608,6 +695,10 @@ func (m *V2rayManager) Start(configJSON []byte) (err error) {
 // 且入站端口已释放，下次 Start 不会因端口占用失败。
 // 超时后放弃等待并返回，closingCh 由后台 goroutine 在 Close 完成后关闭，
 // Start 侧的 closing 等待逻辑会兜底处理端口未释放的情况。
+//
+// 错误语义：Close 返回错误时包装后返回；等待超时（10s）时返回包装的
+// ErrStopTimeout——两种情况均表示停止状态不确定，调用方不得视为"已完全停止"。
+// 未运行/启动中取消路径保持幂等返回 nil。
 func (m *V2rayManager) Stop() error {
 	m.mu.Lock()
 	if !m.isRunning {
@@ -660,17 +751,20 @@ func (m *V2rayManager) Stop() error {
 	select {
 	case err := <-done:
 		if err != nil {
-			m.emitLog(fmt.Sprintf("V2Ray instance close warning: %v", err))
-		} else {
-			m.emitLog("V2Ray core in-memory instance stopped.")
+			// Close 失败（含后台 goroutine 的 panic 路径）：包装后返回，
+			// 调用方不得视为"已完全停止"。
+			m.emitLog(fmt.Sprintf("V2Ray instance close error: %v", err))
+			return fmt.Errorf("failed to close v2ray core instance: %w", err)
 		}
+		m.emitLog("V2Ray core in-memory instance stopped.")
+		return nil
 	case <-time.After(10 * time.Second):
-		// 超时：放弃等待并返回。后台 goroutine 会在 Close 完成后关闭 closingCh，
+		// 超时：放弃等待并返回 ErrStopTimeout——核心可能仍在后台关闭，
+		// 停止状态不确定。后台 goroutine 会在 Close 完成后关闭 closingCh，
 		// Start 侧检测到 closing=true 时会等待 closingCh（最多 5s）兜底端口未释放。
-		m.emitLog("V2Ray instance close timed out after 10s; proceeding with shutdown")
+		m.emitLog("V2Ray instance close timed out after 10s; stop state uncertain")
+		return fmt.Errorf("%w (close still pending in background)", ErrStopTimeout)
 	}
-
-	return nil
 }
 
 // IsRunning 检查 V2Ray 内存实例是否在运行

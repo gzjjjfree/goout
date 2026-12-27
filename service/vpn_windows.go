@@ -83,11 +83,14 @@ type platformState struct {
 
 // windowsProxyBackup 记录 StartVPN 覆盖系统代理前的 HKCU 原始设置，
 // StopVPN 据此恢复用户手动配置的代理（对齐 darwin 侧 backupServiceProxy/restoreServiceProxy）。
+// 含 ProxyEnable 总开关：用户原本启用代理时 StopVPN 写回原值，而非无条件置 0。
 type windowsProxyBackup struct {
 	server        string
 	override      string
+	enable        uint32
 	serverState   proxyValueState
 	overrideState proxyValueState
+	enableState   proxyValueState
 }
 
 // readHKStringValue 读取单个字符串型注册表值，并映射为备份状态。
@@ -104,41 +107,97 @@ func readHKStringValue(key registry.Key, name string) (string, proxyValueState) 
 	}
 }
 
-// backupWindowsProxySettings 读取 HKCU 下 ProxyServer / ProxyOverride 的原始值。
+// readHKDWordValue 读取单个 DWORD 型注册表值（ProxyEnable），并映射为备份状态。
+// GetIntegerValue 在值不存在时返回 ErrNotExist，非 DWORD/QWORD 类型返回 ErrUnexpectedType。
+func readHKDWordValue(key registry.Key, name string) (uint32, proxyValueState) {
+	val, _, err := key.GetIntegerValue(name)
+	switch {
+	case err == nil:
+		// ProxyEnable 按 WinINET 规范恒为 DWORD；QWORD 场景取值截断无实际影响。
+		return uint32(val), proxyPresent
+	case errors.Is(err, registry.ErrNotExist):
+		return 0, proxyAbsent
+	default:
+		// ErrUnexpectedType 等异常：状态未知，恢复时跳过，避免误改用户配置。
+		return 0, proxyUnknown
+	}
+}
+
+// backupWindowsProxySettings 读取 HKCU 下 ProxyServer / ProxyOverride / ProxyEnable 的原始值。
 // 直接走注册表 API（golang.org/x/sys/windows/registry）而不再起一个 powershell：
 // 能区分"值不存在"与"读取失败"两种状态，供 StopVPN 决定是删除还是写回原值。
 func backupWindowsProxySettings() windowsProxyBackup {
 	var b windowsProxyBackup
 	key, err := openWinProxyKey(registry.QUERY_VALUE)
 	if err != nil {
-		// 打开失败：两项均为 proxyUnknown（零值），StopVPN 跳过恢复并告警。
+		// 打开失败：三项均为 proxyUnknown（零值），StopVPN 跳过恢复并告警。
 		return b
 	}
 	defer key.Close()
 
 	b.server, b.serverState = readHKStringValue(key, "ProxyServer")
 	b.override, b.overrideState = readHKStringValue(key, "ProxyOverride")
+	b.enable, b.enableState = readHKDWordValue(key, "ProxyEnable")
 	return b
 }
 
-// restoreProxyValue 按备份状态恢复单个 HKCU 代理项（调用方已持有可写句柄）：
+// restoreProxyValue 按备份状态恢复单个 HKCU 代理字符串项（调用方已持有可写句柄）：
 //   - proxyPresent：写回用户原有值；
 //   - proxyAbsent：删除该值，确保停止后不残留 GoOut 写入的 socks= 地址；
 //   - proxyUnknown：跳过并告警，保留注册表现状（备份读取失败时不误删用户配置）。
-func (v *VPNServiceManager) restoreProxyValue(key registry.Key, name, value string, state proxyValueState) {
+//
+// 返回注册表写入错误，由调用方聚合决定停止失败 / 启动回滚；proxyUnknown 不算错误。
+func (v *VPNServiceManager) restoreProxyValue(key registry.Key, name, value string, state proxyValueState) error {
 	switch state {
 	case proxyPresent:
-		if err := key.SetStringValue(name, value); err != nil {
-			v.emitLog("[Windows-SystemProxy] WARNING: failed to restore %s: %v", name, err)
-		}
+		return key.SetStringValue(name, value)
 	case proxyAbsent:
 		// 值本就不存在（或已被删除）时 ErrNotExist 属预期，静默跳过。
 		if err := key.DeleteValue(name); err != nil && !errors.Is(err, registry.ErrNotExist) {
-			v.emitLog("[Windows-SystemProxy] WARNING: failed to delete %s: %v", name, err)
+			return err
 		}
+		return nil
 	default:
 		v.emitLog("[Windows-SystemProxy] WARNING: original %s was not backed up; leaving registry value unchanged", name)
+		return nil
 	}
+}
+
+// restoreProxyEnable 按备份状态恢复 ProxyEnable 总开关（调用方已持有可写句柄）：
+//   - proxyPresent：写回用户原有开关值（可能为 1，即用户原本启用代理）；
+//   - proxyAbsent：删除该值，确保停止后不残留 GoOut 写入的开关；
+//   - proxyUnknown：跳过并告警，保留注册表现状。
+func (v *VPNServiceManager) restoreProxyEnable(key registry.Key, value uint32, state proxyValueState) error {
+	switch state {
+	case proxyPresent:
+		return key.SetDWordValue("ProxyEnable", value)
+	case proxyAbsent:
+		// 值本就不存在（或已被删除）时 ErrNotExist 属预期，静默跳过。
+		if err := key.DeleteValue("ProxyEnable"); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return err
+		}
+		return nil
+	default:
+		v.emitLog("[Windows-SystemProxy] WARNING: original ProxyEnable was not backed up; leaving registry value unchanged")
+		return nil
+	}
+}
+
+// rollbackProxyWrites 在 StartVPN 多步写入失败后按备份回滚全部三个代理值
+// （句柄已由调用方以 SET_VALUE 权限持有），并返回包装后的原始失败原因。
+// 回滚自身的失败仅告警，不掩盖原始错误。
+func (v *VPNServiceManager) rollbackProxyWrites(key registry.Key, failedName string, cause error) error {
+	v.emitLog("[Windows-SystemProxy] Failed to set %s: %v; rolling back proxy writes to backed-up state", failedName, cause)
+	if err := v.restoreProxyEnable(key, v.proxyBackup.enable, v.proxyBackup.enableState); err != nil {
+		v.emitLog("[Windows-SystemProxy] WARNING: rollback ProxyEnable failed: %v", err)
+	}
+	if err := v.restoreProxyValue(key, "ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState); err != nil {
+		v.emitLog("[Windows-SystemProxy] WARNING: rollback ProxyServer failed: %v", err)
+	}
+	if err := v.restoreProxyValue(key, "ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState); err != nil {
+		v.emitLog("[Windows-SystemProxy] WARNING: rollback ProxyOverride failed: %v", err)
+	}
+	return fmt.Errorf("failed to set %s: %w", failedName, cause)
 }
 
 // CheckVPNPermission 在 Windows 上恒返回 true（系统代理无需额外授权）。
@@ -325,17 +384,16 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 	}
 	defer key.Close()
 
+	// 多步写入非原子：任一步失败即按备份回滚已写入项，避免留下半启用状态
+	// （如 ProxyEnable=1 但 ProxyServer 仍是用户旧值，或残留 GoOut 地址）。
 	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to set ProxyEnable: %v", err)
-		return fmt.Errorf("failed to set ProxyEnable: %w", err)
+		return v.rollbackProxyWrites(key, "ProxyEnable", err)
 	}
 	if err := key.SetStringValue("ProxyServer", proxyServerValue); err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to set ProxyServer: %v", err)
-		return fmt.Errorf("failed to set ProxyServer: %w", err)
+		return v.rollbackProxyWrites(key, "ProxyServer", err)
 	}
 	if err := key.SetStringValue("ProxyOverride", winProxyOverrideValue); err != nil {
-		v.emitLog("[Windows-SystemProxy] Failed to set ProxyOverride: %v", err)
-		return fmt.Errorf("failed to set ProxyOverride: %w", err)
+		return v.rollbackProxyWrites(key, "ProxyOverride", err)
 	}
 
 	// 短临界区提交状态；notifyStateChange 在锁内调用（其回调异步执行，不会死锁）。
@@ -350,6 +408,8 @@ func (v *VPNServiceManager) StartVPN(socksAddr string) error {
 
 // StopVPN disables Windows System Proxy and restores direct connection.
 // 全部经注册表 API 直接操作，不再冷启动 powershell 子进程。
+// 注册表恢复失败时向调用方返回错误，并保持 active=true、保留备份供重试：
+// 避免 UI 显示"已停止"而系统代理仍指向 GoOut 死端口（流量黑洞）。
 func (v *VPNServiceManager) StopVPN() error {
 	// 整段 "关代理 → 恢复备份" 序列由 proxyMu 串行化，且不持有 v.mu。
 	v.proxyMu.Lock()
@@ -364,20 +424,51 @@ func (v *VPNServiceManager) StopVPN() error {
 
 	v.emitLog("[Windows-SystemProxy] Disabling Windows System Proxy...")
 
-	// 关闭代理开关，并按 StartVPN 前的备份恢复用户原有 ProxyServer / ProxyOverride，
+	// 按 StartVPN 前的备份恢复用户原有 ProxyServer / ProxyOverride / ProxyEnable，
 	// 避免清除手动配置的代理或残留 GoOut 写入的 socks= 地址。
 	// 恢复句柄需 QUERY_VALUE|SET_VALUE（DeleteValue 同样要求 SET_VALUE）。
 	// v.proxyBackup 的读写由 proxyMu 串行保护（不再依赖持有 v.mu）。
 	key, err := openWinProxyKey(registry.QUERY_VALUE | registry.SET_VALUE)
 	if err != nil {
 		v.emitLog("[Windows-SystemProxy] Failed to open proxy registry key: %v", err)
+		return fmt.Errorf("failed to open windows proxy registry key: %w", err)
+	}
+	defer key.Close()
+
+	// 恢复顺序：先 ProxyServer / ProxyOverride，最后才动 ProxyEnable 总开关。
+	// 开关最后翻转：仅当服务器地址已正确恢复才重新启用用户代理，
+	// 避免"开关打开 + ProxyServer 仍指向 GoOut 死端口"的黑洞状态。
+	var restoreErrs []error
+	if err := v.restoreProxyValue(key, "ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to restore ProxyServer: %v", err)
+		restoreErrs = append(restoreErrs, err)
+	}
+	if err := v.restoreProxyValue(key, "ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState); err != nil {
+		v.emitLog("[Windows-SystemProxy] Failed to restore ProxyOverride: %v", err)
+		restoreErrs = append(restoreErrs, err)
+	}
+
+	// ProxyEnable 按备份写回用户原有开关值（可能为 1）；仅当 ProxyServer 已正确
+	// 恢复（present/absent 均算恢复成功，unknown 表示不知用户原服务器地址）时才执行，
+	// 否则强制关闭开关，切断指向 GoOut 死端口的流量。
+	if len(restoreErrs) == 0 && v.proxyBackup.serverState != proxyUnknown {
+		if err := v.restoreProxyEnable(key, v.proxyBackup.enable, v.proxyBackup.enableState); err != nil {
+			v.emitLog("[Windows-SystemProxy] Failed to restore ProxyEnable: %v", err)
+			restoreErrs = append(restoreErrs, err)
+		}
 	} else {
 		if err := key.SetDWordValue("ProxyEnable", 0); err != nil {
 			v.emitLog("[Windows-SystemProxy] Failed to disable ProxyEnable: %v", err)
+			restoreErrs = append(restoreErrs, err)
 		}
-		v.restoreProxyValue(key, "ProxyServer", v.proxyBackup.server, v.proxyBackup.serverState)
-		v.restoreProxyValue(key, "ProxyOverride", v.proxyBackup.override, v.proxyBackup.overrideState)
-		key.Close()
+	}
+
+	if len(restoreErrs) > 0 {
+		// 注册表恢复失败：保持 active=true 且不清空备份，调用方可重试停止；
+		// 避免 UI 显示"已停止"而系统代理仍指向 GoOut 死端口。
+		joined := errors.Join(restoreErrs...)
+		v.emitLog("[Windows-SystemProxy] ERROR: failed to restore system proxy: %v", joined)
+		return fmt.Errorf("failed to restore windows system proxy: %w", joined)
 	}
 
 	// 备份已使用完毕即清空（对齐 darwin 侧恢复后置空 proxyBackups）；

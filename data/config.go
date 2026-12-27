@@ -41,23 +41,42 @@ var embeddedResultJSON []byte
 //go:embed cu/result.json
 var embeddedCuResultJSON []byte
 
-// ResolvePath 将任意路径解析为执行目录下的文件路径（只读取执行目录下的文件）
+// ResolvePath 将任意路径解析为执行目录下的文件路径（只读取执行目录下的文件）。
+// 无论输入是绝对路径还是相对路径，返回值都保证不逃逸执行目录：
+// 指向目录外的绝对路径、以及拼接后经 ../ 逃逸的相对路径，
+// 一律回退到执行目录下的同名文件。
 func ResolvePath(path string) string {
 	dir := getTargetDir()
 	if path == "" {
 		return filepath.Join(dir, "goout.json")
 	}
-	if filepath.IsAbs(path) {
-		// 仅允许执行目录下的文件；否则回退到执行目录下的同名文件。
-		// 逃逸判定必须按路径段匹配（rel == ".." 或以 "../" 开头）：
-		// HasPrefix(rel, "..") 会误杀 "..config" 这类合法的目录/文件名。
-		rel, err := filepath.Rel(dir, path)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return path
-		}
-		return filepath.Join(dir, filepath.Base(path))
+	candidate := path
+	if !filepath.IsAbs(path) {
+		// 相对路径先与执行目录拼接；Join 会 Clean 路径，
+		// "sub/../a.json" 收敛为目录内的 "a.json"，而 "../x" 拼接后逃逸目录。
+		candidate = filepath.Join(dir, path)
 	}
-	return filepath.Join(dir, path)
+	if withinDir(dir, candidate) {
+		return candidate
+	}
+	// 逃逸回退：取路径基名放到执行目录下。
+	fallback := filepath.Join(dir, filepath.Base(path))
+	if !withinDir(dir, fallback) {
+		// "." / ".." 等退化输入的 Base 仍是点段，拼接后依旧逃逸；直接返回执行目录本身。
+		return dir
+	}
+	return fallback
+}
+
+// withinDir 判断 path 是否位于 dir 之内（含 dir 本身）。
+// 逃逸判定必须按路径段匹配（rel == ".." 或以 "../" 开头）：
+// HasPrefix(rel, "..") 会误杀 "..config" 这类合法的目录/文件名。
+func withinDir(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 // getTargetDir 获取与运行文件或工作目录相同的目标目录（与 geosite.dat 同一目录）

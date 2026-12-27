@@ -96,7 +96,9 @@ func TestRestoreProxyValue(t *testing.T) {
 	if err := key.SetStringValue("ProxyServer", "old-user-value:8080"); err != nil {
 		t.Fatalf("seed ProxyServer: %v", err)
 	}
-	v.restoreProxyValue(key, "ProxyServer", "restored:1", proxyPresent)
+	if err := v.restoreProxyValue(key, "ProxyServer", "restored:1", proxyPresent); err != nil {
+		t.Fatalf("restoreProxyValue(proxyPresent) = %v, want nil", err)
+	}
 	got, _, err := key.GetStringValue("ProxyServer")
 	if err != nil || got != "restored:1" {
 		t.Fatalf("ProxyServer after proxyPresent restore = %q (err=%v), want %q", got, err, "restored:1")
@@ -106,16 +108,43 @@ func TestRestoreProxyValue(t *testing.T) {
 	if err := key.SetStringValue("ProxyOverride", "socks=127.0.0.1:1"); err != nil {
 		t.Fatalf("seed ProxyOverride: %v", err)
 	}
-	v.restoreProxyValue(key, "ProxyOverride", "", proxyAbsent)
+	if err := v.restoreProxyValue(key, "ProxyOverride", "", proxyAbsent); err != nil {
+		t.Fatalf("restoreProxyValue(proxyAbsent) = %v, want nil", err)
+	}
 	if _, _, err := key.GetStringValue("ProxyOverride"); !errors.Is(err, registry.ErrNotExist) {
 		t.Fatalf("ProxyOverride after proxyAbsent restore: err=%v, want registry.ErrNotExist", err)
 	}
 
 	// proxyUnknown：保持注册表现状，不做任何写/删。
-	v.restoreProxyValue(key, "ProxyServer", "", proxyUnknown)
+	if err := v.restoreProxyValue(key, "ProxyServer", "", proxyUnknown); err != nil {
+		t.Fatalf("restoreProxyValue(proxyUnknown) = %v, want nil", err)
+	}
 	got, _, err = key.GetStringValue("ProxyServer")
 	if err != nil || got != "restored:1" {
 		t.Fatalf("ProxyServer after proxyUnknown = %q (err=%v), want unchanged %q", got, err, "restored:1")
+	}
+
+	// ProxyEnable（DWORD）恢复语义与字符串项一致：present 写回 / absent 删除 / unknown 不改动。
+	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+		t.Fatalf("seed ProxyEnable: %v", err)
+	}
+	if err := v.restoreProxyEnable(key, 0, proxyPresent); err != nil {
+		t.Fatalf("restoreProxyEnable(proxyPresent) = %v, want nil", err)
+	}
+	if enable, _, err := key.GetIntegerValue("ProxyEnable"); err != nil || enable != 0 {
+		t.Fatalf("ProxyEnable after proxyPresent restore = %d (err=%v), want 0", enable, err)
+	}
+	if err := v.restoreProxyEnable(key, 0, proxyAbsent); err != nil {
+		t.Fatalf("restoreProxyEnable(proxyAbsent) = %v, want nil", err)
+	}
+	if _, _, err := key.GetIntegerValue("ProxyEnable"); !errors.Is(err, registry.ErrNotExist) {
+		t.Fatalf("ProxyEnable after proxyAbsent restore: err=%v, want registry.ErrNotExist", err)
+	}
+	if err := v.restoreProxyEnable(key, 1, proxyUnknown); err != nil {
+		t.Fatalf("restoreProxyEnable(proxyUnknown) = %v, want nil", err)
+	}
+	if _, _, err := key.GetIntegerValue("ProxyEnable"); !errors.Is(err, registry.ErrNotExist) {
+		t.Fatalf("ProxyEnable after proxyUnknown restore: err=%v, want still ErrNotExist (unchanged)", err)
 	}
 }
 
@@ -140,5 +169,15 @@ func TestBackupWindowsProxySettingsState(t *testing.T) {
 		if item.state == proxyAbsent && item.value != "" {
 			t.Fatalf("%s absent backup carried value %q, want empty string", item.name, item.value)
 		}
+	}
+
+	// ProxyEnable（DWORD）状态同样必须合法；absent 时取值必须为 0。
+	switch b.enableState {
+	case proxyPresent, proxyAbsent, proxyUnknown:
+	default:
+		t.Fatalf("ProxyEnable state = %d, want a valid proxyValueState", b.enableState)
+	}
+	if b.enableState == proxyAbsent && b.enable != 0 {
+		t.Fatalf("ProxyEnable absent backup carried value %d, want 0", b.enable)
 	}
 }

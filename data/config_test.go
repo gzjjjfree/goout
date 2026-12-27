@@ -10,7 +10,8 @@ import (
 
 // TestResolvePath 验证 ResolvePath 的执行目录归一与逃逸防护：
 // 目录内绝对路径原样返回（含 "..config" 这类合法路径，不得被误判为逃逸），
-// 逃逸目录的绝对路径回退到执行目录下的同名文件。
+// 逃逸目录的绝对路径回退到执行目录下的同名文件；
+// 相对路径同样受契约约束——拼接后经 ../ 逃逸的必须回退，不得返回目录外路径。
 func TestResolvePath(t *testing.T) {
 	dir := getTargetDir()
 
@@ -29,6 +30,17 @@ func TestResolvePath(t *testing.T) {
 		// 逃逸防护：父目录文件必须回退到执行目录下的同名文件。
 		{"abs outside parent", filepath.Join(dir, "..", "evil.json"), filepath.Join(dir, "evil.json")},
 		{"abs outside deep", filepath.Join(dir, "..", "sub", "evil.json"), filepath.Join(dir, "evil.json")},
+		// 相对路径穿越防护：../ 拼接后逃逸执行目录，必须回退到同名文件。
+		{"relative parent traversal", ".." + string(os.PathSeparator) + "evil.json", filepath.Join(dir, "evil.json")},
+		{"relative deep traversal", filepath.Join("..", "..", "evil.json"), filepath.Join(dir, "evil.json")},
+		{"relative traversal via subdir", filepath.Join("sub", "..", "..", "evil.json"), filepath.Join(dir, "evil.json")},
+		// 回归：合法的 "..config" 相对路径不得被误判为穿越。
+		{"relative dotdot-config name", "..config" + string(os.PathSeparator) + "a.json", filepath.Join(dir, "..config", "a.json")},
+		// Join 的 Clean 语义：目录内自收敛路径正常返回。
+		{"relative self-clean", filepath.Join("sub", "..", "a.json"), filepath.Join(dir, "a.json")},
+		// 退化输入："." / ".." 不得返回目录外路径。
+		{"relative dot", ".", dir},
+		{"relative dotdot only", "..", dir},
 	}
 	for _, c := range cases {
 		if got := ResolvePath(c.in); got != c.want {

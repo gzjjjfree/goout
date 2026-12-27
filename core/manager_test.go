@@ -2,9 +2,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -343,5 +345,86 @@ func TestV2rayManager_StopDuringStartCancelsCtx(t *testing.T) {
 	mgr.mu.Unlock()
 	if starting {
 		t.Errorf("expected starting=false after aborted start (retry must be possible)")
+	}
+}
+
+// TestLogWriter_WriteFailureRecorded 验证日志文件写入失败不再被静默忽略：
+// 失败状态被记录（writeErrCount / lastWriteErr）、告警按限速输出到 logErrOutput、
+// 失败字节不计入轮转计数，且首次成功写入清除失败状态。
+func TestLogWriter_WriteFailureRecorded(t *testing.T) {
+	SetLogEnabled(true)
+	defer SetLogEnabled(false)
+
+	// 注入告警输出目标，避免污染测试进程 stderr；测试结束后恢复。
+	origOut := logErrOutput
+	var buf bytes.Buffer
+	logErrOutput = &buf
+	defer func() { logErrOutput = origOut }()
+
+	// 构造"必然写失败"的文件句柄：创建临时文件后立即关闭，
+	// 后续 Write 返回 file already closed 错误。
+	f, err := os.CreateTemp(t.TempDir(), "goout-bad-*.log")
+	if err != nil {
+		t.Fatalf("create temp log file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close temp log file: %v", err)
+	}
+	w := &logWriter{file: f}
+
+	// 临时把 w 注册为全局写入器，验证 LogFileWriteError 查询路径。
+	origWriter := globalLogWriter
+	globalLogWriter = w
+	defer func() { globalLogWriter = origWriter }()
+
+	// 第一次写入失败：记录状态 + 发出告警。Write 对调用方仍返回成功
+	//（日志管线容错：单条落盘失败不阻断内存缓存与 UI 分发）。
+	if _, werr := w.Write([]byte("first line\n")); werr != nil {
+		t.Fatalf("Write should not surface file errors to caller: %v", werr)
+	}
+	if w.writeErrCount != 1 || w.lastWriteErr == nil {
+		t.Errorf("expected writeErrCount=1 and non-nil lastWriteErr, got count=%d err=%v", w.writeErrCount, w.lastWriteErr)
+	}
+	if w.size != 0 {
+		t.Errorf("failed write must not count toward rotation size, got size=%d", w.size)
+	}
+	if !strings.Contains(buf.String(), "日志文件写入失败") {
+		t.Errorf("expected failure warning on logErrOutput, got %q", buf.String())
+	}
+	if count, lastErr := LogFileWriteError(); count != 1 || lastErr == nil {
+		t.Errorf("LogFileWriteError: expected (1, non-nil), got (%d, %v)", count, lastErr)
+	}
+
+	// 限速窗口内的第二次写入失败：状态累计，但不重复告警。
+	if _, werr := w.Write([]byte("second line\n")); werr != nil {
+		t.Fatalf("Write should not surface file errors to caller: %v", werr)
+	}
+	if w.writeErrCount != 2 {
+		t.Errorf("expected writeErrCount=2 after second failure, got %d", w.writeErrCount)
+	}
+	if n := strings.Count(buf.String(), "日志文件写入失败"); n != 1 {
+		t.Errorf("expected warning rate-limited to 1 emission, got %d", n)
+	}
+
+	// 换用健康文件句柄：成功写入清除失败状态并正常计数。
+	good, err := os.CreateTemp(t.TempDir(), "goout-good-*.log")
+	if err != nil {
+		t.Fatalf("create temp log file: %v", err)
+	}
+	defer func() { _ = good.Close() }()
+	w.file = good
+
+	okLine := "ok line\n"
+	if _, werr := w.Write([]byte(okLine)); werr != nil {
+		t.Fatalf("Write to healthy file: %v", werr)
+	}
+	if w.writeErrCount != 0 || w.lastWriteErr != nil {
+		t.Errorf("expected failure state cleared after successful write, got count=%d err=%v", w.writeErrCount, w.lastWriteErr)
+	}
+	if w.size != int64(len(okLine)) {
+		t.Errorf("expected size=%d after successful write, got %d", len(okLine), w.size)
+	}
+	if count, lastErr := LogFileWriteError(); count != 0 || lastErr != nil {
+		t.Errorf("LogFileWriteError after recovery: expected (0, nil), got (%d, %v)", count, lastErr)
 	}
 }
