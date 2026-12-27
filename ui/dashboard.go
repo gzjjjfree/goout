@@ -59,10 +59,13 @@ func sanitizeDashboardLine(line string) string {
 // logRing 固定容量 UI 日志环形缓冲（与 core 的 logRing 同型设计）：buf 恰好持有
 // dashboardMaxLogLines 个槽位，head 指向下一个写入槽。push 原位覆写——零拷贝、无底层
 // 数组扩容，满时最旧行被顶替即释放；内存恒定上限。方法非并发安全，由调用方持 logMu。
+// last 标记末行是否为进度行（可被 replaceLast 原位替换）：进度行覆写不改变行数，
+// 语义日志插入后 last 复位，下一条进度自然开启新行，不会误覆盖历史。
 type logRing struct {
 	buf   []string
 	head  int // 下一个写入槽下标（mod len(buf)）
 	count int // 有效行数
+	last  bool
 }
 
 func (r *logRing) push(msg string) {
@@ -75,6 +78,21 @@ func (r *logRing) push(msg string) {
 	if r.count < n {
 		r.count++
 	}
+	r.last = false
+}
+
+// replaceLast 末行是进度行时原位覆写（行数不变），否则追加新行并标记为进度行。
+func (r *logRing) replaceLast(msg string) {
+	line := sanitizeDashboardLine(msg)
+	if line == "" {
+		return
+	}
+	if r.count > 0 && r.last {
+		r.buf[(r.head-1+len(r.buf))%len(r.buf)] = line
+		return
+	}
+	r.push(line)
+	r.last = true
 }
 
 // appendRaw 将 msgs 按换行拆分、逐行 sanitize 后忽略空行，按顺序写入环形缓冲。
@@ -112,6 +130,7 @@ func (r *logRing) reset() {
 	r.buf = nil
 	r.head = 0
 	r.count = 0
+	r.last = false
 }
 
 // drainLogChan 非阻塞地读取并返回 ch 中当前缓冲的全部消息（按读取顺序）；
@@ -127,6 +146,20 @@ func drainLogChan(ch chan string) []string {
 			}
 		default:
 			return batch
+		}
+	}
+}
+
+// drainLatest 非阻塞读取 ch 中的最后一条消息（进度只保留最新一条，
+// 中间过期的渲染片段直接丢弃），通道为空时返回空串。
+func drainLatest(ch chan string) string {
+	var last string
+	for {
+		select {
+		case msg := <-ch:
+			last = msg
+		default:
+			return last
 		}
 	}
 }
@@ -297,6 +330,9 @@ func SetupDashboard(w fyne.Window) {
 	scroll.SetMinSize(fyne.NewSize(0, 320))
 
 	logChan := make(chan string, dashboardLogChanCap)
+	// progressChan 专供 cf-scanner 进度片段：容量 1 且只保留最新一条，
+	// 由 flushLogsToUI 经 logRing.replaceLast 原位更新日志区（不新增行）。
+	progressChan := make(chan string, 1)
 	var flushScheduled atomic.Bool
 	var lastRenderedText string
 
@@ -307,9 +343,13 @@ func SetupDashboard(w fyne.Window) {
 			return
 		}
 		batch := drainLogChan(logChan)
+		prog := drainLatest(progressChan)
 		logMu.Lock()
 		if len(batch) > 0 {
 			logLines.appendRaw(batch)
+		}
+		if prog != "" {
+			logLines.replaceLast(prog)
 		}
 		nextText := logLines.joined()
 		if !force && nextText == lastRenderedText {
@@ -337,6 +377,7 @@ func SetupDashboard(w fyne.Window) {
 
 	clearLogQueue := func() {
 		drainLogChan(logChan) // 丢弃全部缓冲日志，只保留下方的清空状态
+		drainLatest(progressChan)
 		logMu.Lock()
 		logLines.reset()
 		lastRenderedText = ""
@@ -371,6 +412,24 @@ func SetupDashboard(w fyne.Window) {
 	}
 
 	v2rayMgr = core.GetManager(onLog)
+
+	// onProgress 把 cf-scanner 进度片段送入 progressChan：只保留最新一条，
+	// 由 flushLogsToUI 经 logRing.replaceLast 原位更新日志区（覆写上一条进度行，
+	// 不新增行）。语义日志仍走 onLog 正常追加。
+	onProgress := func(msg string) {
+		if !core.IsLogEnabled() {
+			return
+		}
+		select {
+		case <-progressChan:
+		default:
+		}
+		select {
+		case progressChan <- msg:
+		default:
+		}
+		scheduleFlush()
+	}
 	// VPN 日志不再单独传 onLog 回调：统一走标准 log → logWriter 管线，
 	// 经 core manager 的同一 onLog 闭包送达 UI（与上面一致）。
 	vpnMgr := service.NewVPNServiceManager(cfg.TunIP, "10.0.0.1")
@@ -729,7 +788,7 @@ func SetupDashboard(w fyne.Window) {
 				setControlsEnabled(false)
 				onLog("开始执行 cf-scanner 优选 IP（自定义线路）...")
 				go func() {
-					ips, scanErr := runCustomLineScan(context.Background(), p, onLog)
+					ips, scanErr := runCustomLineScan(context.Background(), p, onLog, onProgress)
 					fyne.Do(func() {
 						customLineScanning.Store(false)
 						if scanErr != nil {

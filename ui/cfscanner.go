@@ -175,19 +175,21 @@ func validatePositiveFloatEntry(name string) func(string) error {
 // cfScanLogger 把 dashboard 日志管线适配为 cf-scanner 的 Logger / ProgressLogger 接口。
 // cf-scanner 有两类输出：语义日志（WriteLog 带 \n 结尾）与进度条渲染片段
 // （经 io.Writer 转发、无 \n、含 \r 控制字符）。语义日志逐行转发到 UI 日志框；
-// 进度片段累积在缓冲区，由后台协程每秒提取最新渲染段转发为一条进度行——
-// 既不让日志框被高频渲染刷屏，也保证测速过程有可见进度。
+// 进度片段累积在缓冲区，由后台协程每秒提取最新渲染段，经 onProgress 回调转发——
+// dashboard 侧以「原位替换」方式写入日志区（覆写上一条进度行），
+// 既不让日志框被高频渲染刷屏，也保证测速过程有单行可见进度。
 type cfScanLogger struct {
-	mu   sync.Mutex
-	frag strings.Builder
-	on   func(string)
+	mu         sync.Mutex
+	frag       strings.Builder
+	on         func(string)
+	onProgress func(string) // 进度片段专用回调（原位替换），nil 时回退 on
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
 }
 
-func newCFScanLogger(on func(string)) *cfScanLogger {
-	l := &cfScanLogger{on: on, stopCh: make(chan struct{})}
+func newCFScanLogger(on func(string), onProgress func(string)) *cfScanLogger {
+	l := &cfScanLogger{on: on, onProgress: onProgress, stopCh: make(chan struct{})}
 	go l.progressLoop()
 	return l
 }
@@ -226,10 +228,16 @@ func (l *cfScanLogger) emitProgress() {
 		seg = seg[i+1:]
 	}
 	seg = strings.TrimSpace(seg)
-	if seg == "" || l.on == nil {
+	if seg == "" {
 		return
 	}
-	l.on(seg)
+	if l.onProgress != nil {
+		l.onProgress(seg)
+		return
+	}
+	if l.on != nil {
+		l.on(seg)
+	}
 }
 
 // WriteLog 实现 cf-scanner 的日志接口：带 \n 的语义日志逐行转发；
@@ -268,7 +276,9 @@ func (l *cfScanLogger) GetColorCodes() bool { return false }
 // 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入 result/result.json
 // （v5-result 核心启动时读取的 IP 池文件，CWD 已由 SetupV2rayHome 切到可写目录）。
 // 返回优选到的 IP 列表；未优选到任何可用 IP 时返回 (nil, nil)。
-func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string)) ([]string, error) {
+// onLog 转发语义日志；onProgress 转发进度渲染片段（dashboard 侧原位替换上一条进度行，
+// 传 nil 时回退到 onLog 逐条追加）。
+func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), onProgress func(string)) ([]string, error) {
 	if !p.IPv4 && !p.IPv6 {
 		return nil, errors.New("请至少勾选一个 IP 版本（IPV4/IPV6）")
 	}
@@ -286,7 +296,7 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string)) 
 	if p.IPv6 {
 		conf.IPv6FilePath = "ips-v6.txt"
 	}
-	logger := newCFScanLogger(onLog)
+	logger := newCFScanLogger(onLog, onProgress)
 	defer logger.stop()
 	// Check() 钳制非法参数并返回告警：告警转发到 UI 日志框，避免参数被静默修改。
 	for _, warn := range conf.Check() {
