@@ -253,7 +253,24 @@ func EnsureResultJSON() {
 			}
 		}
 	}
+	// 清理历史版本遗留文件（见 cleanupLegacyResultFiles），避免存量设备升级后
+	// v5-result 核心加载地址池持续失败。
+	cleanupLegacyResultFiles()
 	_ = SetLineSelectionAndWriteResult(lineSelection)
+}
+
+// cleanupLegacyResultFiles 清理 result/ 目录中历史版本遗留的 result.csv。
+// 旧版自定义线路扫描把 CSV 详细报告写在 result/result.csv（CWD 相对路径）；
+// v5-result 核心的 Configloads 会遍历 result/ 目录、把所有文件名包含 "result"
+// 的文件按 JSON 数组解析，CSV 解析失败会让整个地址池加载中止并返回 nil
+// （调用方忽略错误），导致 result.json 也读不到。新版已把 CSV 改写到 TargetDir
+// 根下（result.csv，result/ 目录之外），此处删除存量遗留文件，
+// 避免升级后持续出错。文件不存在时静默跳过。
+func cleanupLegacyResultFiles() {
+	legacy := filepath.Join(getTargetDir(), "result", "result.csv")
+	if err := os.Remove(legacy); err == nil {
+		log.Printf("[ResultJSON] 已清理历史遗留文件: %s", legacy)
+	}
 }
 
 // CustomLineSelection 是线路选择中「自定义线路」选项的标识值。

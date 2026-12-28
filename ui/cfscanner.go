@@ -6,9 +6,11 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -35,6 +37,7 @@ type cfScanParams struct {
 	PerSegment int     // 每 IP 段筛选数（抽样数）
 	Speed      float64 // 最低下载速度（MB/s）
 	WsPath     string  // WS 路径（深度测速阶段的 WS 可用性检查）
+	Append     bool    // 追加写入：优选结果按地址去重追加到独立追加文件（okresult.json）；结果文件仍覆盖
 }
 
 // defaultCFScanParams 从当前 V2Ray 配置的出站推导弹窗默认值：
@@ -105,6 +108,21 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 	ipv6Check := widget.NewCheck("IPV6", nil)
 	ipv6Check.SetChecked(def.IPv6)
 
+	// 追加写入开关：勾选后优选结果按地址去重追加到独立追加文件 okresult.json
+	//（多次扫描的 IP 池累积，v2ray 不读取该文件，作为可手动筛选的累积记录）；
+	// 结果文件 result/result.json 始终用本次扫描结果覆盖（v2ray 读取的 IP 池）。
+	appendCheck := widget.NewCheck("追加写入文件", nil)
+	appendCheck.SetChecked(def.Append)
+
+	// 编辑结果文件 / 追加文件：打开内置文本编辑器手动修改对应文件
+	//（保存时校验 JSON 数组格式，非法内容会导致 v2ray 核心加载地址池失败）。
+	editResultBtn := widget.NewButton("编辑结果文件", func() {
+		showFileEditor(w, resultFilePath(), "编辑结果文件")
+	})
+	editAppendBtn := widget.NewButton("编辑追加文件", func() {
+		showFileEditor(w, appendFilePath(), "编辑追加文件")
+	})
+
 	items := []*widget.FormItem{
 		{Text: "测试地址", Widget: addrEntry},
 		{Text: "延时 (ms)", Widget: latencyEntry},
@@ -113,6 +131,8 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 		{Text: "每IP段筛选数", Widget: perSegEntry},
 		{Text: "下载速度 (MB/s)", Widget: speedEntry},
 		{Text: "ws路径", Widget: wsEntry},
+		{Text: "结果写入", Widget: appendCheck},
+		{Text: "文件编辑", Widget: container.NewHBox(editResultBtn, editAppendBtn)},
 	}
 
 	d := dialog.NewForm("运行 cf-scanner 优选 IP", "确认", "取消", items, func(ok bool) {
@@ -133,6 +153,7 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 			PerSegment: perSeg,
 			Speed:      speed,
 			WsPath:     strings.TrimSpace(wsEntry.Text),
+			Append:     appendCheck.Checked,
 		})
 	}, w)
 
@@ -277,7 +298,8 @@ func (l *cfScanLogger) GetColorCodes() bool { return false }
 // 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入绝对路径
 // <TargetDir>/result/result.json（v5-result 核心启动时读取的 IP 池文件；
 // TargetDir 在 Android 上为应用可写私有目录、桌面端为可执行文件所在目录，
-// 与核心读取目录一致）。
+// 与核心读取目录一致）。勾选「追加写入文件」时，结果另按地址去重追加到
+// <TargetDir>/okresult.json（独立累积记录，v2ray 不读取）。
 // 返回优选到的 IP 列表；未优选到任何可用 IP 时返回 (nil, nil)。
 // onLog 转发语义日志；onProgress 转发进度渲染片段（dashboard 侧原位替换上一条进度行，
 // 传 nil 时回退到 onLog 逐条追加）。
@@ -350,18 +372,83 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 	// 目录、收集所有文件名包含 "result" 的文件并按 JSON 解析，CSV 解析失败会让
 	// 整个加载中止并返回 nil（调用方忽略该错误），导致 result.json 也读不到。
 	// 因此 CSV 放在 result/ 目录之外（TargetDir 根下）。
-	jsonPath := filepath.Join(data.TargetDir(), "result", "result.json")
+	jsonPath := resultFilePath()
 	csvPath := filepath.Join(data.TargetDir(), "result.csv")
 	if err := cfscutils.SaveToCSV(csvPath, sorted); err != nil {
 		log.Printf("[CustomLine] 保存 CSV 失败: %v", err)
 	}
+	// 结果文件始终用本次扫描结果覆盖（v2ray 读取的 IP 池）。
 	if err := cfscutils.SaveToJSON(jsonPath, sorted); err != nil {
 		return nil, fmt.Errorf("写入优选结果 %s 失败: %w", jsonPath, err)
 	}
 	onLog(fmt.Sprintf("[CustomLine] 优选结果已保存: %s", jsonPath))
+	if p.Append {
+		// 追加写入：按地址去重累积到独立追加文件（result/ 目录之外，v2ray 不读取；
+		// IPv6 地址归一化后去重，多次扫描的 IP 池叠加，可经「编辑追加文件」手动筛选）。
+		if err := cfscutils.AppendToJSONFile(appendFilePath(), sorted, logger); err != nil {
+			return nil, fmt.Errorf("追加优选结果到 %s 失败: %w", appendFilePath(), err)
+		}
+		onLog(fmt.Sprintf("[CustomLine] 优选结果已追加至: %s", appendFilePath()))
+	}
 	ips := make([]string, 0, len(sorted))
 	for _, r := range sorted {
 		ips = append(ips, r.IP)
 	}
 	return ips, nil
+}
+
+// resultFilePath 返回自定义线路结果文件的绝对路径
+// （v5-result 核心启动时读取的 IP 池文件）。
+func resultFilePath() string {
+	return filepath.Join(data.TargetDir(), "result", "result.json")
+}
+
+// appendFilePath 返回「追加文件」的绝对路径：独立 IP 累积记录，位于 result/
+// 目录之外（v2ray 核心只遍历 result/ 目录，不会读取它）。勾选「追加写入文件」
+// 后优选结果按地址去重追加到这里，多次扫描的 IP 池累积，可手动编辑筛选。
+func appendFilePath() string {
+	return filepath.Join(data.TargetDir(), "okresult.json")
+}
+
+// showFileEditor 打开「编辑文件」弹窗：读取指定文件内容到多行文本框，手动编辑
+// 后原子写回。保存前校验内容必须是合法 JSON 数组（{address} 对象数组）——
+// 结果文件由 v5-result 核心按 JSON 数组解析，非法内容会让整个地址池加载失败
+// （调用方忽略错误，cdn- 出站退回模板占位地址），因此校验不通过时拒绝保存并提示。
+func showFileEditor(w fyne.Window, path, title string) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			dialog.ShowInformation("提示", fmt.Sprintf("文件不存在：%s\n请先运行一次优选扫描（如需生成追加文件，请勾选「追加写入文件」）。", path), w)
+		} else {
+			dialog.ShowError(fmt.Errorf("读取文件失败：%w", err), w)
+		}
+		return
+	}
+
+	entry := widget.NewEntry()
+	entry.MultiLine = true
+	entry.SetMinRowsVisible(10)
+	entry.SetText(string(content))
+
+	// d 先声明后赋值：保存/取消按钮的闭包需要引用它（按钮先于弹窗构造）。
+	var d *dialog.CustomDialog
+	saveBtn := widget.NewButton("保存", func() {
+		var arr []map[string]interface{}
+		if jerr := json.Unmarshal([]byte(entry.Text), &arr); jerr != nil {
+			dialog.ShowError(fmt.Errorf("内容不是合法的 JSON 数组，未保存：%w", jerr), w)
+			return
+		}
+		if werr := data.WriteFileAtomic(path, []byte(entry.Text)); werr != nil {
+			dialog.ShowError(fmt.Errorf("保存文件失败：%w", werr), w)
+			return
+		}
+		log.Printf("[CustomLine] 已手动保存文件: %s", path)
+		d.Hide()
+	})
+	cancelBtn := widget.NewButton("取消", func() { d.Hide() })
+
+	d = dialog.NewCustomWithoutButtons(title, container.NewScroll(entry), w)
+	d.SetButtons([]fyne.CanvasObject{saveBtn, cancelBtn})
+	d.Resize(fyne.NewSize(480, 360))
+	d.Show()
 }
