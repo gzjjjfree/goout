@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -256,40 +257,42 @@ func EnsureResultJSON() {
 	_ = SetLineSelectionAndWriteResult(lineSelection)
 }
 
-// cleanupResultDir 清理 result/ 目录中除 result.json 以外的所有文件。
-// 由 SetLineSelectionAndWriteResult 在每次线路选择/启动时调用。
-// v5-result 核心的 Configloads 会遍历 result/ 目录、把所有文件名包含 "result"
-// 的文件按 JSON 数组解析（result.csv、result.json.lock、result1.json 等都会
-// 命中），任何一个解析失败都会让整个地址池加载中止并返回 nil（调用方忽略
-// 错误），导致 result.json 也读不到。删除这些文件以保证每次选择线路时只读入
-// 所选的 IP 源（唯一的 result.json）：
+// cleanupResultDir 清理 result/ 目录中除顶层 result.json 以外的所有文件
+// （递归所有层级）。由 SetLineSelectionAndWriteResult 在每次线路选择/启动时调用。
+// v5-result 核心的 Configloads 用 filepath.WalkDir 递归遍历 result/ 目录、
+// 把所有层级中文件名包含 "result" 的文件按 JSON 数组解析（result.csv、
+// result.json.lock、result1.json、子目录中的 result* 都会命中），任何一个
+// 解析失败都会让整个地址池加载中止并返回 nil（调用方忽略错误），导致
+// result.json 也读不到；合法 JSON 的子目录文件则会混入额外地址。
+// 删除这些文件以保证每次选择线路时只读入所选的 IP 源（唯一的顶层 result.json）：
 //   - 联通/移动线路：result.json 随后由 SetLineSelectionAndWriteResult 用内嵌模板重写；
 //   - 自定义线路：result.json 保留（cf-scanner 优选写入的 IP 池，模板不覆盖）。
 //
 // 历史遗留（如旧版扫描写入的 result/result.csv）也一并清理。
-// 目录不存在/不可读时静默跳过；只处理顶层文件，不递归子目录。
+// 目录不存在/不可读时静默跳过；遍历出错（如权限）跳过该条目不中止。
+// 只删除文件，不删除子目录本身（核心跳过目录，空目录无副作用）。
 func cleanupResultDir() {
 	resultDir := filepath.Join(getTargetDir(), "result")
-	entries, err := os.ReadDir(resultDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	keep := filepath.Join(resultDir, "result.json")
+	_ = filepath.WalkDir(resultDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			// 遍历出错（目录不可读等）：跳过该条目，不中止整体清理。
+			return nil
 		}
-		name := e.Name()
-		// result.json 是生效的 IP 源文件，保留；其余文件名包含 "result" 的
-		// 都会被核心收集解析，一律删除（与核心的收集规则一致，用 contains
-		// 而非前缀匹配，避免漏掉 result.json.lock 这类变体）。
-		if name == "result.json" || !strings.Contains(name, "result") {
-			continue
+		if d.IsDir() {
+			return nil
 		}
-		p := filepath.Join(resultDir, name)
-		if err := os.Remove(p); err == nil {
-			log.Printf("[ResultJSON] 已清理 result 目录文件: %s", p)
+		// 顶层 result.json 是生效的 IP 源文件，保留；其余文件名包含 "result"
+		// 的都会被核心收集解析（含子目录中的），一律删除——与核心的收集规则
+		// 一致，用 contains 而非前缀匹配，避免漏掉 result.json.lock 这类变体。
+		if path == keep || !strings.Contains(d.Name(), "result") {
+			return nil
 		}
-	}
+		if rerr := os.Remove(path); rerr == nil {
+			log.Printf("[ResultJSON] 已清理 result 目录文件: %s", path)
+		}
+		return nil
+	})
 }
 
 // CustomLineSelection 是线路选择中「自定义线路」选项的标识值。
