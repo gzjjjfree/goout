@@ -41,6 +41,9 @@ type cfScanParams struct {
 	// AppendSource IP 源只采用追加文件（okresult.json）中的地址：勾选后
 	// IPV4/IPV6 不可选（禁用），扫描不再解析/下载 ip.txt 列表。
 	AppendSource bool
+	// UsePrev 使用旧优选IP：跳过扫描，直接复用上次优选结果（last_result.json）
+	// 作为当前 IP 池；仅当存在历史优选结果时可选。
+	UsePrev bool
 }
 
 // defaultCFScanParams 从当前 V2Ray 配置的出站推导弹窗默认值：
@@ -133,6 +136,14 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 	appendCheck := widget.NewCheck("写入追加文件", nil)
 	appendCheck.SetChecked(def.Append)
 
+	// 使用旧优选IP：仅当存在历史优选结果（专门文件 last_result.json 存在且有
+	// 可用地址）时可选；勾选后跳过扫描，直接复用上次优选结果作为当前 IP 池。
+	usePrevCheck := widget.NewCheck("使用旧优选IP", nil)
+	usePrevCheck.SetChecked(def.UsePrev)
+	if !hasPrevResult() {
+		usePrevCheck.Disable()
+	}
+
 	// 编辑结果文件 / 追加文件：打开内置文本编辑器手动修改对应文件
 	//（保存时校验 JSON 数组格式，非法内容会导致 v2ray 核心加载地址池失败）。
 	editResultBtn := widget.NewButton("编辑结果文件", func() {
@@ -153,6 +164,7 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 		{Text: "下载速度 (MB/s)", Widget: speedEntry},
 		{Text: "ws路径", Widget: wsEntry},
 		{Text: "结果写入", Widget: appendCheck},
+		{Text: "复用历史", Widget: usePrevCheck},
 		// 两个编辑按钮纵向排列：横向 HBox 会使该行最小宽度超过窄屏手机屏幕
 		// 宽度，弹窗被 MinSize 钳制后溢出屏幕右缘。
 		{Text: "文件编辑", Widget: container.NewVBox(editResultBtn, editAppendBtn)},
@@ -178,6 +190,7 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 			WsPath:       strings.TrimSpace(wsEntry.Text),
 			Append:       appendCheck.Checked,
 			AppendSource: appendSourceCheck.Checked,
+			UsePrev:      usePrevCheck.Checked,
 		})
 	}, w)
 
@@ -324,12 +337,29 @@ func (l *cfScanLogger) GetColorCodes() bool { return false }
 // 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入绝对路径
 // <TargetDir>/result/result.json（v5-result 核心启动时读取的 IP 池文件；
 // TargetDir 在 Android 上为应用可写私有目录、桌面端为可执行文件所在目录，
-// 与核心读取目录一致）。勾选「追加写入文件」时，结果另按地址去重追加到
-// <TargetDir>/okresult.json（独立累积记录，v2ray 不读取）。
+// 与核心读取目录一致）。勾选「写入追加文件」时，结果另按地址去重追加到
+// <TargetDir>/okresult.json（独立累积记录，v2ray 不读取）。有结果产生时
+// 还写入旧优选结果专门文件 last_result.json（供下次「使用旧优选IP」复用）；
+// 勾选「使用旧优选IP」时跳过扫描，直接复用旧优选结果作为当前 IP 池。
 // 返回优选到的 IP 列表；未优选到任何可用 IP 时返回 (nil, nil)。
 // onLog 转发语义日志；onProgress 转发进度渲染片段（dashboard 侧原位替换上一条进度行，
 // 传 nil 时回退到 onLog 逐条追加）。
 func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), onProgress func(string)) ([]string, error) {
+	// 使用旧优选IP：跳过扫描，直接复用旧优选结果作为当前 IP 池。
+	if p.UsePrev {
+		addrs, err := readAddressFile(lastResultFilePath())
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, errors.New("旧优选结果文件中没有可用地址")
+		}
+		if werr := writeResultJSONFile(resultFilePath(), addrs); werr != nil {
+			return nil, werr
+		}
+		onLog(fmt.Sprintf("[CustomLine] 已复用旧优选结果，共 %d 个 IP，写入: %s", len(addrs), resultFilePath()))
+		return addrs, nil
+	}
 	if !p.AppendSource && !p.IPv4 && !p.IPv6 {
 		return nil, errors.New("请至少勾选一个 IP 版本（IPV4/IPV6）")
 	}
@@ -366,7 +396,7 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 	if p.AppendSource {
 		// IP 源只采用追加文件中的地址：直接读取 okresult.json，
 		// 不解析 ip.txt/ips-v6.txt，也不自动下载 Cloudflare 官方列表。
-		addrs, err := readAppendFileAddresses()
+		addrs, err := readAddressFile(appendFilePath())
 		if err != nil {
 			return nil, err
 		}
@@ -435,6 +465,11 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 	for _, r := range sorted {
 		ips = append(ips, r.IP)
 	}
+	// 写入旧优选结果专门文件：供下次「使用旧优选IP」复用。
+	// 写失败不中止流程（结果文件已生效），仅记录日志。
+	if herr := writeResultJSONFile(lastResultFilePath(), ips); herr != nil {
+		log.Printf("[CustomLine] 保存旧优选结果失败: %v", herr)
+	}
 	return ips, nil
 }
 
@@ -451,23 +486,26 @@ func appendFilePath() string {
 	return filepath.Join(data.TargetDir(), "okresult.json")
 }
 
-// readAppendFileAddresses 读取追加文件中的地址列表（{address} 对象 JSON 数组）。
-// 供「追加文件」IP 源模式使用：扫描对象直接来自累积的追加文件，
-// 不再解析/下载 ip.txt 列表。文件不存在/为空/非法 JSON 时返回明确错误。
-func readAppendFileAddresses() ([]string, error) {
-	path := appendFilePath()
+// resultAddress 是结果文件的 {address} 对象格式（与 v5-result 核心解析
+// result.json 的格式一致）。
+type resultAddress struct {
+	Address string `json:"address"`
+}
+
+// readAddressFile 读取指定文件中的地址列表（{address} 对象 JSON 数组）。
+// 供「追加文件」IP 源模式与「使用旧优选IP」复用模式使用：
+// 文件不存在/为空/非法 JSON 时返回明确错误。
+func readAddressFile(path string) ([]string, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("追加文件不存在（%s），请先勾选「写入追加文件」运行一次优选扫描", path)
+			return nil, fmt.Errorf("文件不存在（%s），请先运行一次优选扫描", path)
 		}
-		return nil, fmt.Errorf("读取追加文件失败: %w", err)
+		return nil, fmt.Errorf("读取文件（%s）失败: %w", path, err)
 	}
-	var arr []struct {
-		Address string `json:"address"`
-	}
+	var arr []resultAddress
 	if err := json.Unmarshal(content, &arr); err != nil {
-		return nil, fmt.Errorf("解析追加文件失败（须为 JSON 数组）: %w", err)
+		return nil, fmt.Errorf("解析文件（%s，须为 JSON 数组）失败: %w", path, err)
 	}
 	addrs := make([]string, 0, len(arr))
 	for _, item := range arr {
@@ -476,6 +514,37 @@ func readAppendFileAddresses() ([]string, error) {
 		}
 	}
 	return addrs, nil
+}
+
+// lastResultFilePath 返回「旧优选结果」专门文件的绝对路径：每次优选扫描
+// 产生结果时写入，供下次「使用旧优选IP」复用。位于 TargetDir 根下
+// （result/ 目录之外），v2ray 核心不读取。
+func lastResultFilePath() string {
+	return filepath.Join(data.TargetDir(), "last_result.json")
+}
+
+// hasPrevResult 报告是否存在旧优选结果（专门文件存在且有可用地址）：
+// 决定弹窗中「使用旧优选IP」是否可选。
+func hasPrevResult() bool {
+	addrs, err := readAddressFile(lastResultFilePath())
+	return err == nil && len(addrs) > 0
+}
+
+// writeResultJSONFile 把地址列表按 {address} JSON 数组格式（与 v5-result
+// 核心的 result.json 格式一致）原子写入指定路径。
+func writeResultJSONFile(path string, addrs []string) error {
+	items := make([]resultAddress, 0, len(addrs))
+	for _, a := range addrs {
+		items = append(items, resultAddress{Address: a})
+	}
+	out, err := json.MarshalIndent(items, "", "    ")
+	if err != nil {
+		return fmt.Errorf("序列化优选结果失败: %w", err)
+	}
+	if err := data.WriteFileAtomic(path, out); err != nil {
+		return fmt.Errorf("写入 %s 失败: %w", path, err)
+	}
+	return nil
 }
 
 // showFileEditor 打开「编辑文件」弹窗：读取指定文件内容到多行文本框，手动编辑
