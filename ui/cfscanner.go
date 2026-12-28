@@ -145,7 +145,9 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 	items := []*widget.FormItem{
 		{Text: "测试地址", Widget: addrEntry},
 		{Text: "延时 (ms)", Widget: latencyEntry},
-		{Text: "IP版本", Widget: container.NewHBox(ipv4Check, ipv6Check, appendSourceCheck)},
+		// 三个勾选框纵向排列：横排会使该行最小宽度超过窄屏手机屏幕宽度，
+		// 弹窗被 MinSize 钳制后溢出屏幕右缘（与「文件编辑」行同理）。
+		{Text: "IP版本", Widget: container.NewVBox(ipv4Check, ipv6Check, appendSourceCheck)},
 		{Text: "保留数", Widget: keepEntry},
 		{Text: "每IP段筛选数", Widget: perSegEntry},
 		{Text: "下载速度 (MB/s)", Widget: speedEntry},
