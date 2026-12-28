@@ -994,7 +994,10 @@ func SetupDashboard(w fyne.Window) {
 
 	// 日志区头部：标题 + 清除按钮一行，置于卡片内顶部。
 	logHeader := container.NewBorder(nil, nil, HintText("日志:"), clearBtn, nil)
-	logCard := Card(container.NewVBox(logHeader, scroll))
+	// 卡片内用 Border 而非 VBox：VBox 布局只把子控件排到各自 MinSize 高度，
+	// scroll（MinSize 高 320）不会随卡片拉伸，底部会留白；Border 把 scroll
+	// 作为中心对象填满卡片剩余空间，日志区才能一直延伸到窗口底部。
+	logCard := Card(container.NewBorder(logHeader, nil, nil, nil, scroll))
 
 	topContent := PageContainer(titleCard, controlCard)
 	// Border 布局：上方控制区固定，下方日志卡片占据剩余空间。

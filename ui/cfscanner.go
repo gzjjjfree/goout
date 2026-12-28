@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -273,8 +274,10 @@ func (l *cfScanLogger) GetColorCodes() bool { return false }
 
 // runCustomLineScan 按用户参数执行 cf-scanner 优选 IP 完整流程：
 // IP 列表解析（文件缺失时自动下载 Cloudflare 官方列表）→ 连通性/延时扫描 →
-// 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入 result/result.json
-// （v5-result 核心启动时读取的 IP 池文件，CWD 已由 SetupV2rayHome 切到可写目录）。
+// 深度测速（含 ws 路径的 WS 可用性检查）→ 结果写入绝对路径
+// <TargetDir>/result/result.json（v5-result 核心启动时读取的 IP 池文件；
+// TargetDir 在 Android 上为应用可写私有目录、桌面端为可执行文件所在目录，
+// 与核心读取目录一致）。
 // 返回优选到的 IP 列表；未优选到任何可用 IP 时返回 (nil, nil)。
 // onLog 转发语义日志；onProgress 转发进度渲染片段（dashboard 侧原位替换上一条进度行，
 // 传 nil 时回退到 onLog 逐条追加）。
@@ -291,7 +294,14 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 		FilePath:   "ip.txt",
 		SniDomain:  p.TestAddr,
 		WsConnect:  p.WsPath,
-		OutPrefix:  "result/result",
+		// OutPrefix 不再用于最终保存（优选结果改由下方绝对路径 jsonPath/csvPath 写入），
+		// 保留合法相对路径仅为避免 Check() 产生路径告警。
+		OutPrefix: "result/result",
+		// JsonPath（追加输出文件）goout 并不使用：未启用 AppendMode，也不调用
+		// AppendToJSONFile/CheckWSConnections。但 Check() 会把空串判为「路径无效」
+		// 并回退到 okresult.json，产出的告警会被转发到 UI 日志造成误导；
+		// 显式赋一个合法路径即可消除该告警。
+		JsonPath: "result/result.json",
 	}
 	if p.IPv6 {
 		conf.IPv6FilePath = "ips-v6.txt"
@@ -333,12 +343,22 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 	if len(sorted) == 0 {
 		return nil, nil
 	}
-	if err := cfscutils.SaveToCSV(conf.OutPrefix+".csv", sorted); err != nil {
+	// 优选结果以绝对路径保存：<TargetDir>/result/result.json。
+	// 不用 CWD 相对路径：CWD 与 TargetDir 不一致时（如 SetupV2rayHome 的 chdir
+	// 失败）相对路径会写错目录，v5-result 核心读不到。
+	// CSV 详细报告不能放进 result/ 目录：v5-result 核心的 Configloads 会遍历该
+	// 目录、收集所有文件名包含 "result" 的文件并按 JSON 解析，CSV 解析失败会让
+	// 整个加载中止并返回 nil（调用方忽略该错误），导致 result.json 也读不到。
+	// 因此 CSV 放在 result/ 目录之外（TargetDir 根下）。
+	jsonPath := filepath.Join(data.TargetDir(), "result", "result.json")
+	csvPath := filepath.Join(data.TargetDir(), "result.csv")
+	if err := cfscutils.SaveToCSV(csvPath, sorted); err != nil {
 		log.Printf("[CustomLine] 保存 CSV 失败: %v", err)
 	}
-	if err := cfscutils.SaveToJSON(conf.OutPrefix+".json", sorted); err != nil {
-		return nil, fmt.Errorf("写入优选结果 result/result.json 失败: %w", err)
+	if err := cfscutils.SaveToJSON(jsonPath, sorted); err != nil {
+		return nil, fmt.Errorf("写入优选结果 %s 失败: %w", jsonPath, err)
 	}
+	onLog(fmt.Sprintf("[CustomLine] 优选结果已保存: %s", jsonPath))
 	ips := make([]string, 0, len(sorted))
 	for _, r := range sorted {
 		ips = append(ips, r.IP)

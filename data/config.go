@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -102,6 +103,14 @@ func getTargetDir() string {
 	}
 
 	return targetDir
+}
+
+// TargetDir 对外暴露运行时资产所在的目标目录（与 geosite.dat / result/result.json 同目录）：
+// Android 上为应用可写私有目录，桌面端为可执行文件所在目录。
+// 自定义线路的优选结果保存（ui/cfscanner.go）用它构造绝对路径，
+// 保证与 v5-result 核心读取 result.json 的目录一致。
+func TargetDir() string {
+	return getTargetDir()
 }
 
 // writeFileIfContentChanged 仅在目标文件内容与 content 不一致时才执行写入。
@@ -274,6 +283,10 @@ func SetLineSelectionAndWriteResult(lineSelection string) error {
 	} else {
 		dataBytes = embeddedResultJSON
 	}
+	// 输出保存路径（绝对路径）：Android 上 getTargetDir() 为应用可写私有目录，
+	// 桌面端为可执行文件所在目录；内容未变化时 writeFileIfContentChanged
+	// 会跳过实际写入（防闪存磨损），但落盘位置不变。
+	log.Printf("[ResultJSON] 保存线路 %s 的 result.json: %s", lineSelection, p)
 	return writeFileIfContentChanged(p, dataBytes)
 }
 

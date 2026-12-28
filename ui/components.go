@@ -80,26 +80,19 @@ func EmptyState(title, desc string) *fyne.Container {
 // ============================================================
 
 // cardWidget 把任意内容包成圆角卡片面 + 1px 描边。
+// 注意：卡片自身能否拉伸到容器底部由外层布局决定（如 Border 布局的
+// 中心对象会被拉伸到剩余空间）；卡片内部子控件是否跟随拉伸取决于
+// 内部布局——VBox 只排到子控件 MinSize，需要"直到底部"的内容
+// （如日志滚动区）应使用 Border 布局让其占据中心剩余空间。
 type cardWidget struct {
 	widget.BaseWidget
 	content fyne.CanvasObject
-	// fill 为 true 时，卡片最小高度撑满可用空间（用于日志区等
-	// 需要"直到底部"的区块；scroll 类内容 MinSize 为 0，必须靠 fill 撑开）。
-	fill bool
 }
 
 // Card 创建卡片容器。content 会被施加 SpaceMD 内边距。
 func Card(content fyne.CanvasObject) *cardWidget {
 	w := &cardWidget{content: content}
 	w.ExtendBaseWidget(w)
-	return w
-}
-
-// Fill 让卡片在布局中撑满剩余空间（最小高度设为一个较大值，
-// Border/VBox 布局会将其拉伸到可用区域底部）。
-func (w *cardWidget) Fill() *cardWidget {
-	w.fill = true
-	w.Refresh()
 	return w
 }
 
