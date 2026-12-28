@@ -76,6 +76,8 @@ github.com/cespare/xxhash v1.1.0/go.mod h1:XrSqR1VqqWfGrhpAt58auRo0WTKS1nRRg3ghf
 github.com/cespare/xxhash/v2 v2.1.1/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+github.com/chengxilo/virtualterm v1.0.4 h1:Z6IpERbRVlfB8WkOmtbHiDbBANU7cimRIof7mk9/PwM=
+github.com/chengxilo/virtualterm v1.0.4/go.mod h1:DyxxBZz/x1iqJjFxTFcr6/x+jSpqN0iwWCOK1q10rlY=
 github.com/chzyer/logex v1.1.10/go.mod h1:+Ywpsq7O8HXn0nuIou7OrIPyXbp3wmkHB+jjWRnGsAI=
 github.com/chzyer/readline v0.0.0-20180603132655-2972be24d48e/go.mod h1:nSuG5e5PlCu98SY8svDHJxuZscDgtXS6KTTbou5AhLI=
 github.com/chzyer/test v0.0.0-20180213035817-a1ea475d72b1/go.mod h1:Q3SI9o4m/ZMnBNeIyt5eFwwo7qiLfzFZmjNmxjkiQlU=
@@ -278,8 +280,8 @@ github.com/grpc-ecosystem/grpc-gateway v1.9.0/go.mod h1:vNeuVxBJEsws4ogUvrchl83t
 github.com/grpc-ecosystem/grpc-gateway v1.9.5/go.mod h1:vNeuVxBJEsws4ogUvrchl83t/GYV9WGTSLVdBhOQFDY=
 github.com/gzjjjfree/cf-scanner/v2 v2.0.0 h1:vdX4yPl1x/GWpDhDcnH9m2QU6/8tddB6Adhy0XwSDlA=
 github.com/gzjjjfree/cf-scanner/v2 v2.0.0/go.mod h1:XMxdHlZ/M1qGjoTOl0QoOIwLmIPyqBcBm+Sp+ONIOIE=
-github.com/gzjjjfree/v5-result v1.0.4 h1:zFSWzsY5ejiedCuhQ8KLpQ5Yx42rIZFlq0OlxcYyvXU=
-github.com/gzjjjfree/v5-result v1.0.4/go.mod h1:1/u/M+kjmPI5k4JDWiYhTPYjkSS8SmfWSlV2L55u44c=
+github.com/gzjjjfree/v5-result v1.0.5 h1:jjMVeVRoXBjWDnUkTEHmtE5Y3F6lqn3XQHlDkPurclU=
+github.com/gzjjjfree/v5-result v1.0.5/go.mod h1:1/u/M+kjmPI5k4JDWiYhTPYjkSS8SmfWSlV2L55u44c=
 github.com/hack-pad/go-indexeddb v0.3.2 h1:DTqeJJYc1usa45Q5r52t01KhvlSN02+Oq+tQbSBI91A=
 github.com/hack-pad/go-indexeddb v0.3.2/go.mod h1:QvfTevpDVlkfomY498LhstjwbPW6QC4VC/lxYb0Kom0=
 github.com/hack-pad/safejs v0.1.0 h1:qPS6vjreAqh2amUqj4WNG1zIw7qlRQJ9K10eDKMCnE8=

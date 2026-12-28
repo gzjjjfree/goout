@@ -36,3 +36,5 @@ work/
 # 本地缓存与偏好文件
 .cache/
 .config/
+.gomodcache/
+.gocache/

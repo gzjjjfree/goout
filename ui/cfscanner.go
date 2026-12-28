@@ -38,6 +38,9 @@ type cfScanParams struct {
 	Speed      float64 // 最低下载速度（MB/s）
 	WsPath     string  // WS 路径（深度测速阶段的 WS 可用性检查）
 	Append     bool    // 追加写入：优选结果按地址去重追加到独立追加文件（okresult.json）；结果文件仍覆盖
+	// AppendSource IP 源只采用追加文件（okresult.json）中的地址：勾选后
+	// IPV4/IPV6 不可选（禁用），扫描不再解析/下载 ip.txt 列表。
+	AppendSource bool
 }
 
 // defaultCFScanParams 从当前 V2Ray 配置的出站推导弹窗默认值：
@@ -73,6 +76,7 @@ func defaultCFScanParams(cfg *data.Config) cfScanParams {
 		PerSegment: 200,
 		Speed:      2,
 		WsPath:     wsPath,
+		Append:     true, // 「写入追加文件」默认勾选
 	}
 }
 
@@ -108,10 +112,25 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 	ipv6Check := widget.NewCheck("IPV6", nil)
 	ipv6Check.SetChecked(def.IPv6)
 
-	// 追加写入开关：勾选后优选结果按地址去重追加到独立追加文件 okresult.json
+	// 追加文件 IP 源：勾选后 IP 源只采用追加文件（okresult.json）中的地址，
+	// IPV4/IPV6 不可选（禁用）；取消勾选恢复列表扫描模式。
+	// 先挂 OnChanged 再 SetChecked：初始状态（def.AppendSource）变化时自动联动禁用/启用。
+	appendSourceCheck := widget.NewCheck("追加文件", nil)
+	appendSourceCheck.OnChanged = func(checked bool) {
+		if checked {
+			ipv4Check.Disable()
+			ipv6Check.Disable()
+		} else {
+			ipv4Check.Enable()
+			ipv6Check.Enable()
+		}
+	}
+	appendSourceCheck.SetChecked(def.AppendSource)
+
+	// 追加写入开关（默认勾选）：优选结果按地址去重追加到独立追加文件 okresult.json
 	//（多次扫描的 IP 池累积，v2ray 不读取该文件，作为可手动筛选的累积记录）；
 	// 结果文件 result/result.json 始终用本次扫描结果覆盖（v2ray 读取的 IP 池）。
-	appendCheck := widget.NewCheck("追加写入文件", nil)
+	appendCheck := widget.NewCheck("写入追加文件", nil)
 	appendCheck.SetChecked(def.Append)
 
 	// 编辑结果文件 / 追加文件：打开内置文本编辑器手动修改对应文件
@@ -126,13 +145,15 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 	items := []*widget.FormItem{
 		{Text: "测试地址", Widget: addrEntry},
 		{Text: "延时 (ms)", Widget: latencyEntry},
-		{Text: "IP版本", Widget: container.NewHBox(ipv4Check, ipv6Check)},
+		{Text: "IP版本", Widget: container.NewHBox(ipv4Check, ipv6Check, appendSourceCheck)},
 		{Text: "保留数", Widget: keepEntry},
 		{Text: "每IP段筛选数", Widget: perSegEntry},
 		{Text: "下载速度 (MB/s)", Widget: speedEntry},
 		{Text: "ws路径", Widget: wsEntry},
 		{Text: "结果写入", Widget: appendCheck},
-		{Text: "文件编辑", Widget: container.NewHBox(editResultBtn, editAppendBtn)},
+		// 两个编辑按钮纵向排列：横向 HBox 会使该行最小宽度超过窄屏手机屏幕
+		// 宽度，弹窗被 MinSize 钳制后溢出屏幕右缘。
+		{Text: "文件编辑", Widget: container.NewVBox(editResultBtn, editAppendBtn)},
 	}
 
 	d := dialog.NewForm("运行 cf-scanner 优选 IP", "确认", "取消", items, func(ok bool) {
@@ -145,15 +166,16 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 		perSeg, _ := strconv.Atoi(strings.TrimSpace(perSegEntry.Text))
 		speed, _ := strconv.ParseFloat(strings.TrimSpace(speedEntry.Text), 64)
 		done(true, cfScanParams{
-			TestAddr:   strings.TrimSpace(addrEntry.Text),
-			Latency:    latency,
-			IPv4:       ipv4Check.Checked,
-			IPv6:       ipv6Check.Checked,
-			KeepNum:    keep,
-			PerSegment: perSeg,
-			Speed:      speed,
-			WsPath:     strings.TrimSpace(wsEntry.Text),
-			Append:     appendCheck.Checked,
+			TestAddr:     strings.TrimSpace(addrEntry.Text),
+			Latency:      latency,
+			IPv4:         ipv4Check.Checked,
+			IPv6:         ipv6Check.Checked,
+			KeepNum:      keep,
+			PerSegment:   perSeg,
+			Speed:        speed,
+			WsPath:       strings.TrimSpace(wsEntry.Text),
+			Append:       appendCheck.Checked,
+			AppendSource: appendSourceCheck.Checked,
 		})
 	}, w)
 
@@ -172,7 +194,9 @@ func showCustomLineDialog(w fyne.Window, def cfScanParams, done func(ok bool, p 
 }
 
 // customLineDialogSideMargin 是自定义线路配置弹窗与可见区域左右边缘的边距（像素）。
-const customLineDialogSideMargin = 20
+// 取较小值：表单行（如 IP版本 行的三个勾选框）最小宽度较大，边距过大会让
+// 窄屏手机上弹窗溢出屏幕右缘。
+const customLineDialogSideMargin = 8
 
 func validatePositiveIntEntry(name string) func(string) error {
 	return func(s string) error {
@@ -304,7 +328,7 @@ func (l *cfScanLogger) GetColorCodes() bool { return false }
 // onLog 转发语义日志；onProgress 转发进度渲染片段（dashboard 侧原位替换上一条进度行，
 // 传 nil 时回退到 onLog 逐条追加）。
 func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), onProgress func(string)) ([]string, error) {
-	if !p.IPv4 && !p.IPv6 {
+	if !p.AppendSource && !p.IPv4 && !p.IPv6 {
 		return nil, errors.New("请至少勾选一个 IP 版本（IPV4/IPV6）")
 	}
 	conf := cfsscanner.ScanConfig{
@@ -337,21 +361,36 @@ func runCustomLineScan(ctx context.Context, p cfScanParams, onLog func(string), 
 
 	var ipGroups [][]string
 	var total int
-	if p.IPv4 {
-		groups, count, err := cfscutils.ParseIP(ctx, conf.FilePath, conf.TestNum, "", "", logger)
+	if p.AppendSource {
+		// IP 源只采用追加文件中的地址：直接读取 okresult.json，
+		// 不解析 ip.txt/ips-v6.txt，也不自动下载 Cloudflare 官方列表。
+		addrs, err := readAppendFileAddresses()
 		if err != nil {
-			return nil, fmt.Errorf("解析 IPv4 列表失败: %w", err)
+			return nil, err
 		}
-		ipGroups = append(ipGroups, groups...)
-		total += count
-	}
-	if p.IPv6 {
-		groups, count, err := cfscutils.ParseIP6(ctx, conf.IPv6FilePath, conf.TestNum, "", "", logger)
-		if err != nil {
-			return nil, fmt.Errorf("解析 IPv6 列表失败: %w", err)
+		if len(addrs) == 0 {
+			return nil, errors.New("追加文件中没有可用地址，请先勾选「写入追加文件」运行一次优选扫描")
 		}
-		ipGroups = append(ipGroups, groups...)
-		total += count
+		ipGroups = append(ipGroups, addrs)
+		total = len(addrs)
+		onLog(fmt.Sprintf("[CustomLine] IP 源采用追加文件，共 %d 个地址", total))
+	} else {
+		if p.IPv4 {
+			groups, count, err := cfscutils.ParseIP(ctx, conf.FilePath, conf.TestNum, "", "", logger)
+			if err != nil {
+				return nil, fmt.Errorf("解析 IPv4 列表失败: %w", err)
+			}
+			ipGroups = append(ipGroups, groups...)
+			total += count
+		}
+		if p.IPv6 {
+			groups, count, err := cfscutils.ParseIP6(ctx, conf.IPv6FilePath, conf.TestNum, "", "", logger)
+			if err != nil {
+				return nil, fmt.Errorf("解析 IPv6 列表失败: %w", err)
+			}
+			ipGroups = append(ipGroups, groups...)
+			total += count
+		}
 	}
 	if total <= 0 {
 		return nil, errors.New("没有可扫描的 IP（列表为空或条目全部无效）")
@@ -404,10 +443,37 @@ func resultFilePath() string {
 }
 
 // appendFilePath 返回「追加文件」的绝对路径：独立 IP 累积记录，位于 result/
-// 目录之外（v2ray 核心只遍历 result/ 目录，不会读取它）。勾选「追加写入文件」
+// 目录之外（v2ray 核心只遍历 result/ 目录，不会读取它）。勾选「写入追加文件」
 // 后优选结果按地址去重追加到这里，多次扫描的 IP 池累积，可手动编辑筛选。
 func appendFilePath() string {
 	return filepath.Join(data.TargetDir(), "okresult.json")
+}
+
+// readAppendFileAddresses 读取追加文件中的地址列表（{address} 对象 JSON 数组）。
+// 供「追加文件」IP 源模式使用：扫描对象直接来自累积的追加文件，
+// 不再解析/下载 ip.txt 列表。文件不存在/为空/非法 JSON 时返回明确错误。
+func readAppendFileAddresses() ([]string, error) {
+	path := appendFilePath()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("追加文件不存在（%s），请先勾选「写入追加文件」运行一次优选扫描", path)
+		}
+		return nil, fmt.Errorf("读取追加文件失败: %w", err)
+	}
+	var arr []struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal(content, &arr); err != nil {
+		return nil, fmt.Errorf("解析追加文件失败（须为 JSON 数组）: %w", err)
+	}
+	addrs := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if a := strings.TrimSpace(item.Address); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	return addrs, nil
 }
 
 // showFileEditor 打开「编辑文件」弹窗：读取指定文件内容到多行文本框，手动编辑

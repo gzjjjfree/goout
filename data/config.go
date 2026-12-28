@@ -253,23 +253,42 @@ func EnsureResultJSON() {
 			}
 		}
 	}
-	// 清理历史版本遗留文件（见 cleanupLegacyResultFiles），避免存量设备升级后
-	// v5-result 核心加载地址池持续失败。
-	cleanupLegacyResultFiles()
 	_ = SetLineSelectionAndWriteResult(lineSelection)
 }
 
-// cleanupLegacyResultFiles 清理 result/ 目录中历史版本遗留的 result.csv。
-// 旧版自定义线路扫描把 CSV 详细报告写在 result/result.csv（CWD 相对路径）；
+// cleanupResultDir 清理 result/ 目录中除 result.json 以外的所有文件。
+// 由 SetLineSelectionAndWriteResult 在每次线路选择/启动时调用。
 // v5-result 核心的 Configloads 会遍历 result/ 目录、把所有文件名包含 "result"
-// 的文件按 JSON 数组解析，CSV 解析失败会让整个地址池加载中止并返回 nil
-// （调用方忽略错误），导致 result.json 也读不到。新版已把 CSV 改写到 TargetDir
-// 根下（result.csv，result/ 目录之外），此处删除存量遗留文件，
-// 避免升级后持续出错。文件不存在时静默跳过。
-func cleanupLegacyResultFiles() {
-	legacy := filepath.Join(getTargetDir(), "result", "result.csv")
-	if err := os.Remove(legacy); err == nil {
-		log.Printf("[ResultJSON] 已清理历史遗留文件: %s", legacy)
+// 的文件按 JSON 数组解析（result.csv、result.json.lock、result1.json 等都会
+// 命中），任何一个解析失败都会让整个地址池加载中止并返回 nil（调用方忽略
+// 错误），导致 result.json 也读不到。删除这些文件以保证每次选择线路时只读入
+// 所选的 IP 源（唯一的 result.json）：
+//   - 联通/移动线路：result.json 随后由 SetLineSelectionAndWriteResult 用内嵌模板重写；
+//   - 自定义线路：result.json 保留（cf-scanner 优选写入的 IP 池，模板不覆盖）。
+//
+// 历史遗留（如旧版扫描写入的 result/result.csv）也一并清理。
+// 目录不存在/不可读时静默跳过；只处理顶层文件，不递归子目录。
+func cleanupResultDir() {
+	resultDir := filepath.Join(getTargetDir(), "result")
+	entries, err := os.ReadDir(resultDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		// result.json 是生效的 IP 源文件，保留；其余文件名包含 "result" 的
+		// 都会被核心收集解析，一律删除（与核心的收集规则一致，用 contains
+		// 而非前缀匹配，避免漏掉 result.json.lock 这类变体）。
+		if name == "result.json" || !strings.Contains(name, "result") {
+			continue
+		}
+		p := filepath.Join(resultDir, name)
+		if err := os.Remove(p); err == nil {
+			log.Printf("[ResultJSON] 已清理 result 目录文件: %s", p)
+		}
 	}
 }
 
@@ -280,6 +299,11 @@ func cleanupLegacyResultFiles() {
 const CustomLineSelection = "自定义线路"
 
 func SetLineSelectionAndWriteResult(lineSelection string) error {
+	// 每次线路选择/启动都先清理 result/ 目录中 result.json 以外的文件
+	// （见 cleanupResultDir），保证 v5-result 核心只读入所选的 IP 源。
+	// 放在自定义线路守卫之前：自定义线路虽不覆写 result.json，
+	// 同样需要清理目录中的其他文件。
+	cleanupResultDir()
 	if lineSelection == CustomLineSelection {
 		// 自定义线路：保留 cf-scanner 优选写入的 result/result.json，不用内嵌模板覆盖。
 		return nil

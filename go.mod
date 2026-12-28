@@ -4,7 +4,7 @@ go 1.26.4
 
 require (
 	fyne.io/fyne/v2 v2.8.2
-	github.com/gzjjjfree/v5-result v1.0.4
+	github.com/gzjjjfree/v5-result v1.0.5
 	github.com/xjasonlyu/tun2socks/v2 v2.5.2
 	golang.org/x/sys v0.50.0
 )
@@ -68,7 +68,6 @@ require (
 	github.com/klauspost/cpuid/v2 v2.2.5 // indirect
 	github.com/klauspost/reedsolomon v1.11.7 // indirect
 	github.com/lunixbochs/struc v0.0.0-20200707160740-784aaebc1d40 // indirect
-	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.24 // indirect
 	github.com/miekg/dns v1.1.68 // indirect
 	github.com/mustafaturan/bus v1.0.2 // indirect
